@@ -21,3 +21,36 @@ Search, for the record, is also off the UI thread (`Searcher` on `SEARCH_THREAD`
 - Launch, favorite toggle, reset rank, and clear-history stamp both `all_apps` and `apps` via `reapply_usage()` and do not call `discover_apps()`. Uninstall, exclusion, rename, and icon changes still reload, because those change the discovered set.
 
 Arrow keys scroll the highlighted row into the virtual window, which a full layout used to do by accident.
+
+## Second pass: the work KISS does off the UI thread, or not at all
+
+Same comparison against [Neamar/KISS](https://github.com/Neamar/KISS), four places where RISS still paid for something KISS never pays for.
+
+### Icons are decoded on a worker, not in the frame
+
+`ResultView.setImageAsync` runs `AsyncSetImage`: the row binds with a placeholder, the drawable arrives from an `AsyncTask`. RISS had a decode *budget* instead — up to six decodes per frame, but on the UI thread. On Linux one decode is an icon-theme walk (a few hundred `stat` calls) plus a PNG decode or an SVG rasterisation; on Android it is a JNI drawable render. A flick through unseen icons paid for them in dropped frames.
+
+`src/ui/icons.rs` now has one decoder thread (`riss-icons`). The frame only queues a request and uploads finished pixels; the decoder wakes the UI with `request_repaint` when an icon lands, so the old "repaint again while icons are pending" loop is gone. Requests are a stack: the newest is decoded first, so the rows on screen after a fling beat the rows it flew past (KISS gets this by cancelling the task of a recycled row). `clear()` bumps an epoch, so a decode started before a custom-icon change cannot install the old picture.
+
+### Edits re-derive in memory, they do not rescan
+
+KISS edits the pojo (`Pojo.setName`, `PojoWithTags.setTags`, `AppPojo.setExcluded`) and reloads `AppProvider` only from `LauncherApps.Callback`. RISS called `reload_apps()` — a full XDG walk, or a JNI round trip per package — for tag, alias and icon edits, favorite add/remove/move, exclusion toggles, leaving Settings, settings reset and backup import. A favorite **drag** rescanned for every slot the finger crossed. The edit was not visible until that scan came back.
+
+`RissApp` now keeps the loader's raw answer (`discovered`) and `rederive_apps()` rebuilds `all_apps`, `apps` and the index from it plus history, with no I/O. Starting from the raw list is what makes an edit reversible: clearing custom tags or resetting an alias brings back the *discovered* value (#58). Favorite moves need nothing at all — the bar reads `history.favorites` directly. Only a Linux uninstall still forces a rescan. `src/tests/live_app.rs` checks each edit against the real `RissApp`: visible at once, and zero loader requests.
+
+### Rescan only when a package changed
+
+Without a callback, a launcher either rescans too often or misses installs (#20; launches stopped rescanning in the first pass, so on Android a new app did not appear until restart). The loader now reads a cheap package-state token first and skips the scan when it has not moved:
+
+- Linux: a hash of the application directories' mtimes (installs, removals and upgrades add, delete or rename a `.desktop` file, which updates its directory). A few `stat` calls instead of parsing every file.
+- Android 8+: `PackageManager.getChangedPackages(0).getSequenceNumber()`. On 5–7 the token is unknown and the loader rescans.
+
+The check runs when the window regains focus — when the user comes back from an installer — and on the loader thread. `XDG_DATA_DIRS` usually repeats `/usr/share`, so the application directories are also de-duplicated: `/usr/share/applications` used to be walked and parsed twice per scan.
+
+### Android discovery is one query, and does not hold the UI hostage
+
+- `queryIntentActivities(MAIN/LAUNCHER)` replaces `getInstalledApplications` + `getLaunchIntentForPackage` per package (a binder round trip each, each one running two intent resolutions in the package manager). It is the one-call equivalent of KISS's `LauncherApps.getActivityList`, available on every API level RISS supports, and it returns only launchable activities. Labels come from `ResolveInfo.loadLabel`, the label KISS shows. The old walk stays as a fallback.
+- Each entry is read inside its own JNI local frame. The old loop leaked several local references per package and could overflow the local reference table on a phone with many packages.
+- `get_android_app()` returned the `MutexGuard`, and discovery held it for the whole package walk on the loader thread — while the UI thread takes the same lock every frame for the window insets. The "background" loader froze the UI for as long as it ran. It now clones the `AndroidApp` handle and releases the lock at once.
+
+Not verified here: an on-device run. The Android changes are compile-checked by CI (`cargo check --target aarch64-linux-android --all-targets`); the JNI signatures are the documented framework ones.

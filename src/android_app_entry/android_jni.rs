@@ -25,9 +25,27 @@ pub fn set_android_app(app: AndroidApp) {
     info!("AndroidApp stored successfully");
 }
 
-/// Get the stored AndroidApp
-fn get_android_app() -> Option<std::sync::MutexGuard<'static, AndroidApp>> {
-    ANDROID_APP.get().map(|m| m.lock().unwrap())
+/// A handle to the stored AndroidApp.
+///
+/// `AndroidApp` is a cheap reference-counted handle, so this returns a clone
+/// and releases the lock at once. It used to return the `MutexGuard`, and
+/// every caller held it for its whole JNI conversation: app discovery on the
+/// loader thread kept it for the full package walk, while the UI thread
+/// locks it on every frame for the window insets (`window_geometry`). The
+/// "background" loader therefore froze the UI for as long as discovery ran,
+/// and an icon render blocked the inset watcher the same way.
+fn get_android_app() -> Option<AndroidApp> {
+    ANDROID_APP
+        .get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Clear a pending Java exception so the next JNI call on this thread is not
+/// poisoned by it.
+fn clear_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
 }
 
 /// Window size and visible content rect. With `adjustResize` the content
@@ -58,25 +76,33 @@ pub fn internal_data_path() -> Option<PathBuf> {
     path
 }
 
-/// Discover all installed applications using JNI and PackageManager
+/// Discover the launchable applications.
+///
+/// KISS's `LoadAppPojos` asks the system for the launcher activities in one
+/// call (`LauncherApps.getActivityList`) and reads each label from the
+/// returned object. RISS used to ask for *every* installed package
+/// (`getInstalledApplications`, a few hundred on a typical phone, most of
+/// them not launchable) and then call `getLaunchIntentForPackage` for each
+/// one -- a binder round trip per package, each of which runs two intent
+/// resolutions inside the package manager. `queryIntentActivities` for
+/// `MAIN`/`LAUNCHER` is the one-call equivalent available on every API level
+/// RISS supports, and it returns only what a launcher can show.
+///
+/// Every entry is read inside its own JNI local frame. The old loop leaked
+/// several local references per package (labels, `toString()` results, the
+/// class lookups inside `get_string`) and could overflow the local reference
+/// table on a phone with many packages.
 pub fn discover_apps_jni() -> Vec<AppEntry> {
-    let app_guard = match get_android_app() {
-        Some(guard) => guard,
-        None => {
-            error!("AndroidApp not initialized");
-            return Vec::new();
-        }
+    let Some(app) = get_android_app() else {
+        error!("AndroidApp not initialized");
+        return Vec::new();
     };
 
-    // Get JavaVM pointer from AndroidApp
-    let app: &AndroidApp = &*app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         error!("JavaVM pointer is null");
         return Vec::new();
     }
-
-    // Create JavaVM from raw pointer
     let vm = match unsafe { jni::JavaVM::from_raw(vm_ptr) } {
         Ok(vm) => vm,
         Err(e) => {
@@ -84,12 +110,7 @@ pub fn discover_apps_jni() -> Vec<AppEntry> {
             return Vec::new();
         }
     };
-
-    // Get activity object
-    let activity_obj = app.activity_as_ptr() as jobject;
-    let activity = unsafe { JObject::from_raw(activity_obj) };
-
-    // Attach current thread to JVM
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jobject) };
     let mut env = match vm.attach_current_thread() {
         Ok(env) => env,
         Err(e) => {
@@ -98,134 +119,213 @@ pub fn discover_apps_jni() -> Vec<AppEntry> {
         }
     };
 
-    let mut apps = Vec::new();
+    let mut apps = env
+        .with_local_frame(32, |env| {
+            Ok::<_, jni::errors::Error>(discover_with_package_manager(env, &activity))
+        })
+        .unwrap_or_default();
+    clear_exception(&mut env);
 
-    // Get PackageManager
-    let pm = match env.call_method(
-        &activity,
-        "getPackageManager",
-        "()Landroid/content/pm/PackageManager;",
-        &[],
-    ) {
-        Ok(val) => val.l().unwrap(),
-        Err(e) => {
-            error!("Failed to get PackageManager: {:?}", e);
-            return Vec::new();
-        }
-    };
-
-    // Get list of installed applications
-    let installed_apps = match env.call_method(
-        &pm,
-        "getInstalledApplications",
-        "(I)Ljava/util/List;",
-        &[JValue::Int(128)], // GET_META_DATA
-    ) {
-        Ok(val) => val.l().unwrap(),
-        Err(e) => {
-            error!("Failed to get installed apps: {:?}", e);
-            return Vec::new();
-        }
-    };
-
-    // Get the size of the list
-    let size = match env.call_method(&installed_apps, "size", "()I", &[]) {
-        Ok(val) => val.i().unwrap_or(0),
-        Err(_) => 0,
-    };
-
-    info!("Found {} installed applications", size);
-
-    // Iterate through all installed apps
-    for i in 0..size {
-        let app_info = match env.call_method(
-            &installed_apps,
-            "get",
-            "(I)Ljava/lang/Object;",
-            &[JValue::Int(i)],
-        ) {
-            Ok(val) => val.l().unwrap(),
-            Err(_) => continue,
-        };
-
-        if let Some(entry) = process_app_info(&mut env, &pm, &app_info) {
-            apps.push(entry);
-        }
-
-        let _ = env.delete_local_ref(app_info);
-    }
-
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    // `sort_by_cached_key` lowercases each name once, not twice per
+    // comparison.
+    apps.sort_by_cached_key(|a| a.name.to_lowercase());
     info!("Processed {} launchable applications", apps.len());
     apps
 }
 
-/// Process a single ApplicationInfo object
-fn process_app_info(env: &mut JNIEnv, pm: &JObject, app_info: &JObject) -> Option<AppEntry> {
-    // Get package name
-    let package_name_field = env
-        .get_field(app_info, "packageName", "Ljava/lang/String;")
-        .ok()?;
-    let package_name_obj = package_name_field.l().ok()?;
-    let package_name: String = env.get_string((&package_name_obj).into()).ok()?.into();
-
-    // Check if this app has a launch intent
-    let launch_intent = env
+fn discover_with_package_manager(env: &mut JNIEnv, activity: &JObject) -> Vec<AppEntry> {
+    let pm = match env
         .call_method(
-            pm,
-            "getLaunchIntentForPackage",
-            "(Ljava/lang/String;)Landroid/content/Intent;",
-            &[JValue::Object(&package_name_obj)],
+            activity,
+            "getPackageManager",
+            "()Landroid/content/pm/PackageManager;",
+            &[],
         )
-        .ok()?
-        .l()
-        .ok()?;
-
-    if launch_intent.is_null() {
-        return None;
-    }
-
-    // Get app label
-    let app_label = env
-        .call_method(
-            pm,
-            "getApplicationLabel",
-            "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;",
-            &[JValue::Object(app_info)],
-        )
-        .ok()?
-        .l()
-        .ok()?;
-
-    let name: String = if !app_label.is_null() {
-        let to_string = env
-            .call_method(&app_label, "toString", "()Ljava/lang/String;", &[])
-            .ok()?
-            .l()
-            .ok()?;
-        let name_str = env.get_string((&to_string).into()).ok()?;
-        name_str.into()
-    } else {
-        package_name.clone()
+        .and_then(|value| value.l())
+    {
+        Ok(pm) if !pm.is_null() => pm,
+        _ => {
+            clear_exception(env);
+            error!("Failed to get PackageManager");
+            return Vec::new();
+        }
     };
 
-    let flags = env.get_field(app_info, "flags", "I").ok()?.i().unwrap_or(0);
-    let is_system = (flags & 1) != 0;
+    if let Some(apps) = discover_launcher_activities(env, &pm) {
+        return apps;
+    }
+    // The single query failed (it should not): fall back to the old
+    // per-package walk rather than showing an empty drawer.
+    clear_exception(env);
+    error!("queryIntentActivities failed; falling back to the per-package walk");
+    discover_installed_applications(env, &pm)
+}
 
+/// `PackageManager.queryIntentActivities(MAIN/LAUNCHER)`: one binder call
+/// for the whole drawer. One entry per package -- RISS keys launches,
+/// history and favorites by package name -- keeping the first activity the
+/// system lists, which is what `getLaunchIntentForPackage` resolves to.
+fn discover_launcher_activities(env: &mut JNIEnv, pm: &JObject) -> Option<Vec<AppEntry>> {
+    let action = env.new_string("android.intent.action.MAIN").ok()?;
+    let intent = env
+        .new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&action)],
+        )
+        .ok()?;
+    let category = env.new_string("android.intent.category.LAUNCHER").ok()?;
+    env.call_method(
+        &intent,
+        "addCategory",
+        "(Ljava/lang/String;)Landroid/content/Intent;",
+        &[JValue::Object(&category)],
+    )
+    .ok()?;
+    let resolved = env
+        .call_method(
+            pm,
+            "queryIntentActivities",
+            "(Landroid/content/Intent;I)Ljava/util/List;",
+            &[JValue::Object(&intent), JValue::Int(0)],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if resolved.is_null() {
+        return None;
+    }
+    let size = env
+        .call_method(&resolved, "size", "()I", &[])
+        .ok()?
+        .i()
+        .unwrap_or(0);
+    info!("Found {} launcher activities", size);
+
+    let mut apps: Vec<AppEntry> = Vec::with_capacity(size.max(0) as usize);
+    let mut seen = std::collections::HashSet::with_capacity(size.max(0) as usize);
+    for i in 0..size {
+        let entry = env
+            .with_local_frame(16, |env| {
+                Ok::<_, jni::errors::Error>(entry_from_resolve_info(env, pm, &resolved, i))
+            })
+            .ok()
+            .flatten();
+        clear_exception(env);
+        if let Some(entry) = entry {
+            if seen.insert(entry.exec.clone()) {
+                apps.push(entry);
+            }
+        }
+    }
+    Some(apps)
+}
+
+/// Read one `ResolveInfo` of the launcher query into an entry.
+fn entry_from_resolve_info(
+    env: &mut JNIEnv,
+    pm: &JObject,
+    list: &JObject,
+    index: i32,
+) -> Option<AppEntry> {
+    let resolve_info = env
+        .call_method(list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(index)])
+        .ok()?
+        .l()
+        .ok()?;
+    if resolve_info.is_null() {
+        return None;
+    }
+    let activity_info = env
+        .get_field(
+            &resolve_info,
+            "activityInfo",
+            "Landroid/content/pm/ActivityInfo;",
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if activity_info.is_null() {
+        return None;
+    }
+    let app_info = env
+        .get_field(
+            &activity_info,
+            "applicationInfo",
+            "Landroid/content/pm/ApplicationInfo;",
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if app_info.is_null() {
+        return None;
+    }
+    let package_name_obj = env
+        .get_field(&activity_info, "packageName", "Ljava/lang/String;")
+        .ok()?
+        .l()
+        .ok()?;
+    if package_name_obj.is_null() {
+        return None;
+    }
+    let package_name: String = env.get_string((&package_name_obj).into()).ok()?.into();
+
+    // `ResolveInfo.loadLabel`: the activity's label, falling back to the
+    // application's -- the label KISS shows (`LauncherActivityInfo.getLabel`).
+    let label = env
+        .call_method(
+            &resolve_info,
+            "loadLabel",
+            "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;",
+            &[JValue::Object(pm)],
+        )
+        .and_then(|value| value.l())
+        .ok()
+        .filter(|label| !label.is_null());
+    clear_exception(env);
+    let name = label
+        .and_then(|label| char_sequence_to_string(env, &label))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| package_name.clone());
+
+    Some(build_entry(env, &app_info, package_name, name))
+}
+
+fn char_sequence_to_string(env: &mut JNIEnv, sequence: &JObject) -> Option<String> {
+    let string = env
+        .call_method(sequence, "toString", "()Ljava/lang/String;", &[])
+        .ok()?
+        .l()
+        .ok()?;
+    if string.is_null() {
+        return None;
+    }
+    let value: String = env.get_string((&string).into()).ok()?.into();
+    Some(value)
+}
+
+/// The fields every discovery path reads from an `ApplicationInfo`.
+fn build_entry(
+    env: &mut JNIEnv,
+    app_info: &JObject,
+    package_name: String,
+    name: String,
+) -> AppEntry {
+    let flags = env
+        .get_field(app_info, "flags", "I")
+        .and_then(|value| value.i())
+        .unwrap_or(0);
+    clear_exception(env);
+    let is_system = (flags & 1) != 0;
     let category = get_app_category(env, app_info);
     let tags = build_tags_from_package(&package_name);
 
-    // Use package name as icon identifier (icons will be loaded lazily in UI)
-    let icon_id = package_name.clone();
-
-    let _ = env.delete_local_ref(launch_intent);
-    let _ = env.delete_local_ref(package_name_obj);
-
-    Some(AppEntry {
+    AppEntry {
         name,
         comment: package_name.clone(),
+        // Use package name as icon identifier (icons are loaded lazily).
+        icon: package_name.clone(),
         exec: package_name,
-        icon: icon_id,
         categories: if category.is_empty() {
             vec![if is_system {
                 "System".to_string()
@@ -241,7 +341,179 @@ fn process_app_info(env: &mut JNIEnv, pm: &JObject, app_info: &JObject) -> Optio
         last_launched: 0,
         is_favorite: false,
         is_system,
-    })
+    }
+}
+
+/// The pre-KISS discovery: every installed package, then a launch-intent
+/// lookup per package. Kept only as the fallback of
+/// [`discover_with_package_manager`].
+fn discover_installed_applications(env: &mut JNIEnv, pm: &JObject) -> Vec<AppEntry> {
+    let installed_apps = match env
+        .call_method(
+            pm,
+            "getInstalledApplications",
+            "(I)Ljava/util/List;",
+            &[JValue::Int(128)], // GET_META_DATA
+        )
+        .and_then(|value| value.l())
+    {
+        Ok(list) if !list.is_null() => list,
+        _ => {
+            clear_exception(env);
+            error!("Failed to get installed apps");
+            return Vec::new();
+        }
+    };
+
+    let size = env
+        .call_method(&installed_apps, "size", "()I", &[])
+        .and_then(|value| value.i())
+        .unwrap_or(0);
+    info!("Found {} installed applications", size);
+
+    let mut apps = Vec::new();
+    for i in 0..size {
+        let entry = env
+            .with_local_frame(16, |env| {
+                let app_info = env
+                    .call_method(
+                        &installed_apps,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[JValue::Int(i)],
+                    )
+                    .and_then(|value| value.l());
+                Ok::<_, jni::errors::Error>(match app_info {
+                    Ok(app_info) if !app_info.is_null() => process_app_info(env, pm, &app_info),
+                    _ => None,
+                })
+            })
+            .ok()
+            .flatten();
+        clear_exception(env);
+        if let Some(entry) = entry {
+            apps.push(entry);
+        }
+    }
+    apps
+}
+
+/// Process a single ApplicationInfo object (fallback path).
+fn process_app_info(env: &mut JNIEnv, pm: &JObject, app_info: &JObject) -> Option<AppEntry> {
+    let package_name_obj = env
+        .get_field(app_info, "packageName", "Ljava/lang/String;")
+        .ok()?
+        .l()
+        .ok()?;
+    if package_name_obj.is_null() {
+        return None;
+    }
+    let package_name: String = env.get_string((&package_name_obj).into()).ok()?.into();
+
+    // Check if this app has a launch intent
+    let launch_intent = env
+        .call_method(
+            pm,
+            "getLaunchIntentForPackage",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&package_name_obj)],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if launch_intent.is_null() {
+        return None;
+    }
+
+    let label = env
+        .call_method(
+            pm,
+            "getApplicationLabel",
+            "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;",
+            &[JValue::Object(app_info)],
+        )
+        .and_then(|value| value.l())
+        .ok()
+        .filter(|label| !label.is_null());
+    clear_exception(env);
+    let name = label
+        .and_then(|label| char_sequence_to_string(env, &label))
+        .unwrap_or_else(|| package_name.clone());
+
+    Some(build_entry(env, app_info, package_name, name))
+}
+
+/// `PackageManager.getChangedPackages(0).getSequenceNumber()`: a counter the
+/// system bumps on every install, removal, update or enable-state change
+/// (API 26+). Comparing it with the value read at the last scan tells
+/// whether a rescan can find anything, which is the question KISS gets
+/// answered by `LauncherApps.Callback`.
+///
+/// `None` on API 21-25, where the method does not exist, and on any JNI
+/// failure: the caller then rescans, which is always correct.
+pub fn package_change_sequence() -> Option<u64> {
+    let app = get_android_app()?;
+    let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
+    if vm_ptr.is_null() {
+        return None;
+    }
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr).ok()? };
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jobject) };
+    let mut env = vm.attach_current_thread().ok()?;
+
+    let sdk = env
+        .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
+        .and_then(|value| value.i())
+        .unwrap_or(0);
+    clear_exception(&mut env);
+    if sdk < 26 {
+        return None;
+    }
+
+    let result = env
+        .with_local_frame(8, |env| {
+            Ok::<_, jni::errors::Error>(read_change_sequence(env, &activity))
+        })
+        .ok()
+        .flatten();
+    clear_exception(&mut env);
+    result
+}
+
+fn read_change_sequence(env: &mut JNIEnv, activity: &JObject) -> Option<u64> {
+    let pm = env
+        .call_method(
+            activity,
+            "getPackageManager",
+            "()Landroid/content/pm/PackageManager;",
+            &[],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if pm.is_null() {
+        return None;
+    }
+    let changed = env
+        .call_method(
+            &pm,
+            "getChangedPackages",
+            "(I)Landroid/content/pm/ChangedPackages;",
+            &[JValue::Int(0)],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    // `null` means nothing changed since boot: sequence 0.
+    if changed.is_null() {
+        return Some(0);
+    }
+    let sequence = env
+        .call_method(&changed, "getSequenceNumber", "()I", &[])
+        .ok()?
+        .i()
+        .ok()?;
+    Some(sequence as u32 as u64)
 }
 
 fn get_app_category(env: &mut JNIEnv, app_info: &JObject) -> String {
@@ -287,7 +559,7 @@ fn build_tags_from_package(package_name: &str) -> Vec<String> {
 /// Render an Android application's Drawable into a small RGBA bitmap.
 pub fn load_app_icon_jni(package_name: &str) -> Option<IconPixels> {
     let app_guard = get_android_app()?;
-    let app: &AndroidApp = &*app_guard;
+    let app: &AndroidApp = &app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         return None;
@@ -424,7 +696,7 @@ fn render_app_icon(env: &mut JNIEnv, activity: &JObject, package_name: &str) -> 
 pub fn open_url_jni(url: &str) -> Result<(), String> {
     let app_guard = get_android_app().ok_or("AndroidApp not initialized")?;
 
-    let app: &AndroidApp = &*app_guard;
+    let app: &AndroidApp = &app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         return Err("JavaVM pointer is null".to_string());
@@ -505,7 +777,7 @@ pub fn open_url_jni(url: &str) -> Result<(), String> {
 pub fn launch_app_jni(package_name: &str) -> Result<(), String> {
     let app_guard = get_android_app().ok_or("AndroidApp not initialized")?;
 
-    let app: &AndroidApp = &*app_guard;
+    let app: &AndroidApp = &app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         return Err("JavaVM pointer is null".to_string());
@@ -575,7 +847,7 @@ pub fn launch_app_jni(package_name: &str) -> Result<(), String> {
 pub fn uninstall_app_jni(package_name: &str) -> Result<(), String> {
     let app_guard = get_android_app().ok_or("AndroidApp not initialized")?;
 
-    let app: &AndroidApp = &*app_guard;
+    let app: &AndroidApp = &app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         return Err("JavaVM pointer is null".to_string());
@@ -641,7 +913,7 @@ pub fn uninstall_app_jni(package_name: &str) -> Result<(), String> {
 pub fn open_app_info_jni(package_name: &str) -> Result<(), String> {
     let app_guard = get_android_app().ok_or("AndroidApp not initialized")?;
 
-    let app: &AndroidApp = &*app_guard;
+    let app: &AndroidApp = &app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         return Err("JavaVM pointer is null".to_string());
@@ -707,7 +979,7 @@ pub fn open_app_info_jni(package_name: &str) -> Result<(), String> {
 pub fn view_in_store_jni(package_name: &str) -> Result<(), String> {
     let app_guard = get_android_app().ok_or("AndroidApp not initialized")?;
 
-    let app: &AndroidApp = &*app_guard;
+    let app: &AndroidApp = &app_guard;
     let vm_ptr = app.vm_as_ptr() as *mut JavaVMPtr;
     if vm_ptr.is_null() {
         return Err("JavaVM pointer is null".to_string());

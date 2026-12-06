@@ -410,12 +410,12 @@ fn parse_desktop_file(path: &Path) -> Option<AppEntry> {
     })
 }
 
-/// Scan standard directories for .desktop files
-pub fn discover_apps() -> Vec<AppEntry> {
-    let mut entries = Vec::new();
-    let mut seen = HashMap::new();
-
-    // Standard XDG application directories
+/// The XDG application directories, in lookup order, without duplicates.
+///
+/// `XDG_DATA_DIRS` normally repeats `/usr/share` and `/usr/local/share`, so
+/// without the dedup the biggest directory on the system was walked and every
+/// one of its `.desktop` files parsed twice per scan.
+fn application_dirs() -> Vec<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = vec![
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/usr/local/share/applications"),
@@ -435,7 +435,29 @@ pub fn discover_apps() -> Vec<AppEntry> {
         }
     }
 
-    for dir in &search_dirs {
+    dedup_dirs(search_dirs)
+}
+
+/// Drop repeated directories, keeping the first occurrence (and so the
+/// lookup order). `/usr/share/applications/` and `/usr/share/applications`
+/// are the same directory; `Path` equality already ignores the trailing
+/// slash.
+fn dedup_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
+/// Scan standard directories for .desktop files
+pub fn discover_apps() -> Vec<AppEntry> {
+    let mut entries = Vec::new();
+    let mut seen = HashMap::new();
+
+    for dir in &application_dirs() {
         if !dir.exists() {
             continue;
         }
@@ -445,6 +467,61 @@ pub fn discover_apps() -> Vec<AppEntry> {
     // Sort by name
     entries.sort_by_key(|a| a.name.to_lowercase());
     entries
+}
+
+/// A cheap fingerprint of the installed application set.
+///
+/// Installing, removing or upgrading a package adds, deletes or renames a
+/// `.desktop` file, and each of those updates the modification time of the
+/// directory holding it. So hashing the mtimes of the application
+/// directories (and their subdirectories, which `scan_directory` also walks)
+/// tells whether a rescan can find anything new -- with a few `stat` calls
+/// instead of parsing every `.desktop` file. A directory that appears or
+/// disappears changes the hash too.
+///
+/// `None` would mean "unknown, always rescan"; on Linux the answer is always
+/// known.
+pub fn package_state_token() -> Option<u64> {
+    Some(dirs_state_token(&application_dirs()))
+}
+
+fn dirs_state_token(dirs: &[PathBuf]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for dir in dirs {
+        hash_dir_tree(dir, &mut hasher, 0);
+    }
+    hasher.finish()
+}
+
+fn hash_dir_tree(dir: &Path, hasher: &mut impl std::hash::Hasher, depth: usize) {
+    use std::hash::Hash;
+    dir.hash(hasher);
+    let Ok(meta) = fs::metadata(dir) else {
+        // Absent: hash the absence, so creating it later changes the token.
+        0u8.hash(hasher);
+        return;
+    };
+    if !meta.is_dir() {
+        1u8.hash(hasher);
+        return;
+    }
+    meta.modified().ok().hash(hasher);
+    // Same recursion `scan_directory` does, bounded against symlink loops.
+    if depth >= 8 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut subdirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    // `read_dir` order is unspecified; the token must not depend on it.
+    subdirs.sort();
+    for sub in subdirs {
+        hash_dir_tree(&sub, hasher, depth + 1);
+    }
 }
 
 fn scan_directory(dir: &Path, entries: &mut Vec<AppEntry>, seen: &mut HashMap<String, usize>) {
@@ -653,5 +730,86 @@ mod icon_tests {
     fn broken_svg_falls_back_instead_of_panicking() {
         assert!(render_svg(b"<svg", ICON_TEXTURE_PIXELS).is_none());
         assert!(render_svg(b"not xml at all", ICON_TEXTURE_PIXELS).is_none());
+    }
+}
+
+#[cfg(test)]
+mod package_state_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("riss-package-state-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// Directory mtimes can have coarse granularity on some filesystems;
+    /// wait until a write is guaranteed to land on a later timestamp.
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn repeated_xdg_dirs_are_scanned_once() {
+        let dirs = dedup_dirs(vec![
+            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("/usr/local/share/applications"),
+            PathBuf::from("/home/u/.local/share/applications"),
+            PathBuf::from("/usr/local/share/applications"),
+            PathBuf::from("/usr/share/applications/"),
+        ]);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/share/applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/home/u/.local/share/applications"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_token_is_stable_while_nothing_is_installed() {
+        let root = temp_root("stable");
+        let apps = root.join("applications");
+        fs::create_dir_all(apps.join("kde")).unwrap();
+        fs::write(apps.join("a.desktop"), "[Desktop Entry]\nName=A\n").unwrap();
+        let dirs = vec![apps];
+        assert_eq!(dirs_state_token(&dirs), dirs_state_token(&dirs));
+    }
+
+    #[test]
+    fn installing_or_removing_a_desktop_file_moves_the_token() {
+        let root = temp_root("install");
+        let apps = root.join("applications");
+        fs::create_dir_all(apps.join("nested")).unwrap();
+        let dirs = vec![apps.clone()];
+        let before = dirs_state_token(&dirs);
+
+        tick();
+        fs::write(apps.join("new.desktop"), "[Desktop Entry]\nName=New\n").unwrap();
+        let installed = dirs_state_token(&dirs);
+        assert_ne!(before, installed, "an install must be noticed");
+
+        tick();
+        fs::write(apps.join("nested/deep.desktop"), "x").unwrap();
+        let nested = dirs_state_token(&dirs);
+        assert_ne!(installed, nested, "subdirectories are scanned too");
+
+        tick();
+        fs::remove_file(apps.join("new.desktop")).unwrap();
+        assert_ne!(nested, dirs_state_token(&dirs), "a removal must be noticed");
+    }
+
+    #[test]
+    fn a_directory_appearing_moves_the_token() {
+        let root = temp_root("appear");
+        let apps = root.join("applications");
+        let dirs = vec![apps.clone()];
+        let absent = dirs_state_token(&dirs);
+        fs::create_dir_all(&apps).unwrap();
+        assert_ne!(absent, dirs_state_token(&dirs));
     }
 }

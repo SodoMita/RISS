@@ -26,7 +26,9 @@ impl RissApp {
                         .clicked()
                     {
                         self.screen = Screen::Launcher;
-                        self.reload_apps();
+                        // No setting changes the discovered package set, so
+                        // leaving Settings re-derives instead of rescanning.
+                        self.rederive_apps();
                     }
                     ui.heading("Settings");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -285,7 +287,7 @@ impl RissApp {
                 // Favorites and tags are deliberately preserved.
                 self.history.clear_history();
                 self.save_history();
-                self.reapply_usage();
+                self.rederive_apps();
                 self.set_status("History cleared (favorites kept)");
             }
             "manage-favorites" => self.open_favorites_manager(Screen::Settings),
@@ -295,7 +297,7 @@ impl RissApp {
                     .values
                     .insert("edit-excluded-apps".into(), String::new());
                 self.save_settings();
-                self.reload_apps();
+                self.rederive_apps();
             }
             "reset-excluded-from-history-apps" => {
                 self.settings
@@ -312,7 +314,8 @@ impl RissApp {
             }
             "reset-all" => {
                 let save_failed = self.settings.reset().err();
-                self.reload_apps();
+                self.clear_max_result_count_cache();
+                self.rederive_apps();
                 match save_failed {
                     Some(err) => self.set_status(format!("Settings reset but not saved: {err}")),
                     None => self.set_status("Settings reset"),
@@ -329,7 +332,9 @@ impl RissApp {
                     self.history = history;
                     self.save_settings();
                     self.save_history();
-                    self.reload_apps();
+                    self.clear_max_result_count_cache();
+                    self.icons.clear();
+                    self.rederive_apps();
                     self.set_status("Backup imported");
                 }
                 Err(error) => self.set_status(error),

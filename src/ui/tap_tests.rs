@@ -225,7 +225,7 @@ impl Rig {
     fn reset(&mut self) {
         self.app.history = HistoryData::default();
         self.app.status_message = None;
-        self.app.reapply_usage();
+        self.app.rederive_apps();
         // Not Escape: the launcher treats it as "back" and leaves the
         // all-apps list, which would make every later tap hit nothing.
         egui::Popup::close_all(&self.ctx);
@@ -447,7 +447,7 @@ fn favorites_row_sits_midway_between_results_and_search() {
         let apps = forty_apps("", &[]);
         rig.app.install_apps_for_test(apps);
         rig.app.history.add_favorite(EXEC);
-        rig.app.reapply_usage();
+        rig.app.rederive_apps();
         rig.app.show_all_apps = true;
         rig.app.update_results();
         rig.step(Vec::new());

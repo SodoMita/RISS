@@ -155,7 +155,7 @@ impl RissApp {
         self.editing_tags = None;
         self.favorites_query.clear();
         self.screen = self.favorites_return;
-        self.reload_apps();
+        self.rederive_apps();
     }
 
     /// Add an app to the end of the favorites bar.
@@ -163,7 +163,7 @@ impl RissApp {
         if self.history.add_favorite(exec) {
             let name = self.favorite_display_name(exec);
             self.save_history();
-            self.reload_apps();
+            self.rederive_apps();
             self.set_status(format!("{name} was added to favorites"));
         }
     }
@@ -173,16 +173,17 @@ impl RissApp {
         if self.history.remove_favorite(exec) {
             let name = self.favorite_display_name(exec);
             self.save_history();
-            self.reload_apps();
+            self.rederive_apps();
             self.set_status(format!("{name} was removed from favorites"));
         }
     }
 
     /// Reorder one favorite; `delta` is negative to move it left.
     pub(super) fn move_favorite_exec(&mut self, exec: &str, delta: isize) {
+        // The bar reads its order straight from `history.favorites`, so a
+        // move changes nothing the app lists or the index hold.
         if self.history.move_favorite_by(exec, delta) {
             self.save_history();
-            self.reload_apps();
         }
     }
 
@@ -250,7 +251,9 @@ impl RissApp {
                 drag.anchor_x += slots as f32 * pitch;
                 drag.moved = true;
             }
-            self.reload_apps();
+            // No reload: the bar is drawn from `history.favorites`, which
+            // the move above already reordered. This used to rescan every
+            // installed package for each slot the finger crossed.
             // The item moved, so its menu is no longer the point.
             egui::Popup::close_id(ctx, popup_id);
             ctx.request_repaint();
@@ -262,7 +265,7 @@ impl RissApp {
     pub(super) fn clear_favorites(&mut self) {
         let count = self.history.clear_favorites();
         self.save_history();
-        self.reload_apps();
+        self.rederive_apps();
         let message = if count == 0 {
             "No favorites to clear".to_owned()
         } else {

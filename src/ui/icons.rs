@@ -203,92 +203,255 @@ mod tests {
     }
 }
 
-// Picked from PR #47 (022f224): the name-keyed icon cache with a
-// per-frame decode budget, which is what made long-list flicks stutter.
+// The icon cache. Picked from PR #47 (022f224) as a name-keyed cache with a
+// per-frame decode budget; decoding has since moved off the UI thread.
+//
+// KISS never decodes an icon in the frame a finger moves:
+// `ResultView.setImageAsync` hands the work to an `AsyncTask`
+// (`AsyncSetImage`), the row shows a placeholder, and the drawable is set when
+// the task finishes. The budget RISS had instead still ran up to six decodes
+// on the UI thread per frame -- on Linux each one an icon-theme walk of a few
+// hundred `stat` calls plus a PNG decode or an SVG rasterisation, on Android
+// a JNI drawable render -- so a flick through a drawer of unseen icons paid
+// for them in dropped frames. Now the UI thread only queues a request and
+// uploads finished pixels; one decoder thread does the rest.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 
 use eframe::egui::{ColorImage, TextureHandle, TextureId};
 
 #[cfg(target_os = "android")]
-use crate::android_app_entry::{self as app_entry, AppEntry};
+use crate::android_app_entry::{self as app_entry, AppEntry, IconPixels};
 #[cfg(not(target_os = "android"))]
-use crate::app_entry::{self, AppEntry};
+use crate::app_entry::{self, AppEntry, IconPixels};
 
-/// How many icons may be decoded during one frame.
-const DECODE_BUDGET: usize = 6;
+/// The decode function: `app_entry::load_icon_rgba` in production.
+type IconLoader = Arc<dyn Fn(&AppEntry) -> Option<IconPixels> + Send + Sync>;
 
+/// One decode request.
+struct IconJob {
+    key: String,
+    entry: AppEntry,
+    epoch: u64,
+}
+
+/// One decode answer. `pixels` is `None` when the icon does not exist.
+struct IconDone {
+    key: String,
+    epoch: u64,
+    pixels: Option<IconPixels>,
+}
+
+/// Requests waiting for the decoder, newest last.
 #[derive(Default)]
+struct JobQueue {
+    jobs: Vec<IconJob>,
+    shutdown: bool,
+}
+
+/// The decoder thread and its two queues.
+///
+/// Requests form a *stack*: the decoder always takes the newest one. During
+/// a fling the rows requested last are the rows on screen now, so they are
+/// decoded before rows the list has already scrolled past -- the effect KISS
+/// gets from cancelling the `AsyncSetImage` of a recycled row.
+struct IconDecoder {
+    queue: Arc<(Mutex<JobQueue>, Condvar)>,
+    done: Receiver<IconDone>,
+}
+
+impl IconDecoder {
+    fn spawn(loader: IconLoader, ctx: egui::Context) -> Self {
+        let queue: Arc<(Mutex<JobQueue>, Condvar)> = Arc::default();
+        let worker_queue = Arc::clone(&queue);
+        let (done_tx, done) = channel::<IconDone>();
+        let spawned = std::thread::Builder::new()
+            .name("riss-icons".to_string())
+            .spawn(move || decode_loop(&worker_queue, &done_tx, &*loader, &ctx));
+        if let Err(err) = spawned {
+            log::error!("Could not start the icon decoder: {err}");
+        }
+        Self { queue, done }
+    }
+
+    fn push(&self, job: IconJob) {
+        let (lock, wake) = &*self.queue;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs
+            .push(job);
+        wake.notify_one();
+    }
+
+    /// Forget every request the decoder has not started yet.
+    fn cancel_queued(&self) {
+        let (lock, _) = &*self.queue;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).jobs.clear();
+    }
+}
+
+impl Drop for IconDecoder {
+    fn drop(&mut self) {
+        // Not joined: a decode in progress may take a while, and nothing
+        // waits for its answer any more. The thread exits at its next look
+        // at the queue.
+        let (lock, wake) = &*self.queue;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
+        wake.notify_one();
+    }
+}
+
+fn decode_loop(
+    queue: &(Mutex<JobQueue>, Condvar),
+    done: &Sender<IconDone>,
+    loader: &(dyn Fn(&AppEntry) -> Option<IconPixels> + Send + Sync),
+    ctx: &egui::Context,
+) {
+    let (lock, wake) = queue;
+    loop {
+        let job = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if let Some(job) = state.jobs.pop() {
+                    break job;
+                }
+                state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let pixels = loader(&job.entry).filter(valid_pixels);
+        let answer = IconDone {
+            key: job.key,
+            epoch: job.epoch,
+            pixels,
+        };
+        if done.send(answer).is_err() {
+            return;
+        }
+        // Wake the UI to upload the texture. Repeated requests before the
+        // next frame coalesce into one repaint.
+        ctx.request_repaint();
+    }
+}
+
+/// Reject buffers that do not describe a non-empty RGBA image.
+fn valid_pixels((width, height, rgba): &IconPixels) -> bool {
+    let valid_len = width
+        .checked_mul(*height)
+        .and_then(|pixels| pixels.checked_mul(4));
+    *width > 0 && *height > 0 && valid_len == Some(rgba.len())
+}
+
 pub(super) struct IconCache {
     textures: HashMap<String, TextureHandle>,
     /// Keys with no loadable icon. Remembered so a missing icon is looked for
     /// exactly once instead of on every frame it is on screen.
     missing: HashSet<String>,
-    budget: usize,
-    pending: bool,
+    /// Keys handed to the decoder and not answered yet, so a row that stays
+    /// on screen does not queue its icon again every frame.
+    in_flight: HashSet<String>,
+    /// Bumped by [`Self::clear`]; an answer from before the bump is dropped.
+    epoch: u64,
+    /// Started on the first request, so a screen without icons (or a test)
+    /// never spawns the thread.
+    decoder: Option<IconDecoder>,
+    loader: IconLoader,
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self::with_loader(Arc::new(app_entry::load_icon_rgba))
+    }
 }
 
 impl IconCache {
-    /// Allow a fresh batch of decodes and forget last frame's backlog.
-    ///
-    /// Called once per frame by [`crate::ui`], before any panel draws, so that
-    /// the favorites bar and the result list share one budget.
-    pub(super) fn begin_frame(&mut self) {
-        self.budget = DECODE_BUDGET;
-        self.pending = false;
+    fn with_loader(loader: IconLoader) -> Self {
+        Self {
+            textures: HashMap::new(),
+            missing: HashSet::new(),
+            in_flight: HashSet::new(),
+            epoch: 0,
+            decoder: None,
+            loader,
+        }
     }
 
-    /// `true` while some visible row is still waiting for its icon, which is
-    /// the caller's cue to schedule another repaint. Taking the flag clears
-    /// it, so a screen that draws no icons cannot latch it on forever.
-    pub(super) fn take_pending(&mut self) -> bool {
-        std::mem::take(&mut self.pending)
+    /// Upload whatever the decoder finished since the last frame.
+    ///
+    /// Called once per frame, before any panel draws, so a texture that
+    /// arrived is painted in the same frame by both the favorites bar and the
+    /// result list. Uploading is a copy into egui's texture manager; the GPU
+    /// transfer happens with the frame's other texture deltas.
+    pub(super) fn begin_frame(&mut self, ctx: &egui::Context) {
+        let Some(decoder) = &self.decoder else {
+            return;
+        };
+        while let Ok(done) = decoder.done.try_recv() {
+            if done.epoch != self.epoch {
+                continue;
+            }
+            self.in_flight.remove(&done.key);
+            match done.pixels {
+                Some((width, height, rgba)) => {
+                    let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    let texture = ctx.load_texture(
+                        format!("app-icon:{}", done.key),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.textures.insert(done.key, texture);
+                }
+                None => {
+                    self.missing.insert(done.key);
+                }
+            }
+        }
+    }
+
+    /// `true` while an icon is still being decoded. Informational only: the
+    /// decoder wakes the UI itself when an icon is ready, so nothing has to
+    /// keep repainting to wait for it.
+    pub(super) fn is_loading(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     /// Drop every cached texture, e.g. after an icon setting changed.
     pub(super) fn clear(&mut self) {
         self.textures.clear();
         self.missing.clear();
+        self.in_flight.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if let Some(decoder) = &self.decoder {
+            decoder.cancel_queued();
+        }
     }
 
-    /// The icon texture for `entry`, decoding it when this frame still has
-    /// budget. `None` means "no icon", either permanently (the icon does not
-    /// exist) or for now (the decode is queued for a later frame).
+    /// The icon texture for `entry`. Never decodes on the calling thread:
+    /// `None` means "no icon", either permanently (the icon does not exist)
+    /// or for now (the decode is queued and the UI is woken when it lands).
     pub(super) fn texture(&mut self, ctx: &egui::Context, entry: &AppEntry) -> Option<TextureId> {
         let key = icon_key(entry);
         if let Some(texture) = self.textures.get(key) {
             return Some(texture.id());
         }
-        if self.missing.contains(key) {
+        if self.missing.contains(key) || self.in_flight.contains(key) {
             return None;
         }
-        if self.budget == 0 {
-            self.pending = true;
-            return None;
-        }
-        self.budget -= 1;
-
-        let Some((width, height, rgba)) = app_entry::load_icon_rgba(entry) else {
-            self.missing.insert(key.to_owned());
-            return None;
-        };
-        let valid_len = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4));
-        if width == 0 || height == 0 || valid_len != Some(rgba.len()) {
-            self.missing.insert(key.to_owned());
-            return None;
-        }
-
-        let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        let texture = ctx.load_texture(
-            format!("app-icon:{key}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        let id = texture.id();
-        self.textures.insert(key.to_owned(), texture);
-        Some(id)
+        let loader = &self.loader;
+        let decoder = self
+            .decoder
+            .get_or_insert_with(|| IconDecoder::spawn(Arc::clone(loader), ctx.clone()));
+        decoder.push(IconJob {
+            key: key.to_owned(),
+            entry: entry.clone(),
+            epoch: self.epoch,
+        });
+        self.in_flight.insert(key.to_owned());
+        None
     }
 }
 
@@ -311,4 +474,155 @@ pub(super) fn initial(name: &str) -> char {
         .to_uppercase()
         .next()
         .unwrap_or('?')
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn entry(icon: &str) -> AppEntry {
+        let mut entry = AppEntry::virtual_entry(icon, "", icon);
+        entry.icon = icon.to_string();
+        entry
+    }
+
+    fn red_square() -> IconPixels {
+        (2, 2, [255u8, 0, 0, 255].repeat(4))
+    }
+
+    /// Run frames until `entry` has a texture (or a verdict), like the UI.
+    fn settle(cache: &mut IconCache, ctx: &egui::Context, entry: &AppEntry) -> Option<TextureId> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cache.begin_frame(ctx);
+            if let Some(id) = cache.texture(ctx, entry) {
+                return Some(id);
+            }
+            if !cache.is_loading() || Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_slow_decode_never_blocks_the_frame() {
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::with_loader(Arc::new(|_: &AppEntry| {
+            std::thread::sleep(Duration::from_millis(300));
+            Some(red_square())
+        }));
+        let started = Instant::now();
+        assert!(cache.texture(&ctx, &entry("slow")).is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the frame waited {:?} for a decode",
+            started.elapsed()
+        );
+        assert!(cache.is_loading());
+        assert!(settle(&mut cache, &ctx, &entry("slow")).is_some());
+        assert!(!cache.is_loading());
+    }
+
+    #[test]
+    fn each_icon_is_decoded_once() {
+        let ctx = egui::Context::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut cache = IconCache::with_loader(Arc::new(move |e: &AppEntry| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (e.icon != "absent").then(red_square)
+        }));
+        // A row that stays on screen asks every frame while the decode runs.
+        for _ in 0..50 {
+            cache.texture(&ctx, &entry("present"));
+            cache.texture(&ctx, &entry("absent"));
+        }
+        assert!(settle(&mut cache, &ctx, &entry("present")).is_some());
+        assert!(settle(&mut cache, &ctx, &entry("absent")).is_none());
+        for _ in 0..50 {
+            cache.begin_frame(&ctx);
+            cache.texture(&ctx, &entry("present"));
+            cache.texture(&ctx, &entry("absent"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one decode per key");
+    }
+
+    #[test]
+    fn broken_pixel_buffers_count_as_missing() {
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::with_loader(Arc::new(|_: &AppEntry| Some((4, 4, vec![0u8; 3]))));
+        assert!(settle(&mut cache, &ctx, &entry("broken")).is_none());
+        assert!(cache.missing.contains("broken"));
+    }
+
+    #[test]
+    fn an_answer_from_before_clear_is_dropped() {
+        let ctx = egui::Context::default();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let mut cache = IconCache::with_loader(Arc::new(move |_: &AppEntry| {
+            let (open, cv) = &*worker_gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Some(red_square())
+        }));
+        assert!(cache.texture(&ctx, &entry("icon")).is_none());
+        // The custom icon changes while the old decode is still running.
+        cache.clear();
+        {
+            let (open, cv) = &*gate;
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        cache.begin_frame(&ctx);
+        assert!(
+            cache.textures.is_empty(),
+            "a texture decoded for the old icon setting was installed"
+        );
+        // Asking again decodes afresh.
+        assert!(settle(&mut cache, &ctx, &entry("icon")).is_some());
+    }
+
+    #[test]
+    fn the_newest_request_is_decoded_first() {
+        let ctx = egui::Context::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&order);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let mut cache = IconCache::with_loader(Arc::new(move |e: &AppEntry| {
+            if e.icon == "first" {
+                // Hold the decoder until every other request is queued.
+                let (open, cv) = &*worker_gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            seen.lock().unwrap().push(e.icon.clone());
+            Some(red_square())
+        }));
+        cache.texture(&ctx, &entry("first"));
+        std::thread::sleep(Duration::from_millis(50));
+        for name in ["scrolled-past", "on-screen"] {
+            cache.texture(&ctx, &entry(name));
+        }
+        {
+            let (open, cv) = &*gate;
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(settle(&mut cache, &ctx, &entry("scrolled-past")).is_some());
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["first", "on-screen", "scrolled-past"],
+            "rows requested last are the rows on screen now"
+        );
+    }
 }

@@ -11,7 +11,8 @@ use crate::search::{self, MatchType, ResultAction, ResultView, SearchEngine, Sea
 use crate::settings::SettingsData;
 use eframe::egui::{self, RichText};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod colors;
@@ -51,6 +52,43 @@ fn load_app_entries() -> Vec<AppEntry> {
     apps
 }
 
+/// What the provider loader answers: the discovered list, or `None` when a
+/// check found the installed package set unchanged since the last scan.
+type LoaderAnswer = Option<Vec<AppEntry>>;
+
+/// Build the provider-loading worker.
+///
+/// KISS reloads `AppProvider` from `LauncherApps.Callback`, i.e. only when a
+/// package actually changed. RISS has no such callback (#20), so it asks the
+/// platform for a cheap *package-state token* instead -- the application
+/// directories' modification times on Linux, `PackageManager`'s change
+/// sequence number on Android -- and rescans only when that token moved.
+/// A forced request (startup, a Linux uninstall) always rescans.
+///
+/// The token is read *before* the scan, so a package installed while the scan
+/// runs moves the token past the stored one and is picked up next time.
+fn spawn_app_loader(ctx: &egui::Context) -> (AppLoader<LoaderAnswer>, Arc<AtomicBool>) {
+    let force = Arc::new(AtomicBool::new(true));
+    let force_flag = Arc::clone(&force);
+    let last_token: Mutex<Option<u64>> = Mutex::new(None);
+    let ctx = ctx.clone();
+    let loader = AppLoader::new(
+        move || {
+            let forced = force_flag.swap(false, Ordering::AcqRel);
+            let token = app_entry::package_state_token();
+            let mut last = last_token.lock().unwrap_or_else(|e| e.into_inner());
+            if !forced && token.is_some() && *last == token {
+                return None;
+            }
+            let apps = load_app_entries();
+            *last = token;
+            Some(apps)
+        },
+        move || ctx.request_repaint(),
+    );
+    (loader, force)
+}
+
 /// A result row asked to activate while `results` was borrowed for painting.
 enum Deferred {
     Activate(usize),
@@ -70,7 +108,16 @@ enum Screen {
 
 pub struct RissApp {
     query: String,
-    /// Every discovered app, including ones excluded from the lists.
+    /// The provider loader's last answer, exactly as discovered: no alias,
+    /// no custom tags or icon, no usage. KISS keeps its pojos and edits them
+    /// in place; RISS keeps the raw list so an edit can be *undone* without
+    /// I/O (clearing custom tags or resetting an alias has to bring back the
+    /// discovered value, which an in-place overlay would have lost). Every
+    /// user-data change re-derives `all_apps` from here in
+    /// [`Self::rederive_apps`]; only a real package change rescans.
+    discovered: Vec<AppEntry>,
+    /// Every discovered app, including ones excluded from the lists, with the
+    /// user's data (usage, favorite, alias, tags, icon) stamped on.
     all_apps: Vec<AppEntry>,
     /// Apps shown in the normal lists (exclusions applied).
     apps: Vec<AppEntry>,
@@ -87,7 +134,10 @@ pub struct RissApp {
     search_worker: SearchWorker,
     /// The provider-loading worker. Scanning `.desktop` files / crossing JNI
     /// never happens inside a frame.
-    app_loader: AppLoader<Vec<AppEntry>>,
+    app_loader: AppLoader<LoaderAnswer>,
+    /// Set before a request that must rescan whatever the package-state
+    /// token says; cleared by the loader when it takes the job.
+    force_reload: Arc<AtomicBool>,
     /// Generation of the search whose outcome we are willing to paint.
     /// Anything else is stale and is thrown away.
     expected_search_generation: u64,
@@ -101,6 +151,9 @@ pub struct RissApp {
     /// the host's `.desktop` scan finished. Production never sets this.
     #[cfg(test)]
     ignore_loader: bool,
+    /// Test-only: how many times the provider loader was asked to scan.
+    #[cfg(test)]
+    loader_requests: usize,
     /// A UI-thread searcher for the modal favourites picker, so there is one
     /// scoring dialect in the process and not two.
     picker_searcher: KissSearcher,
@@ -183,8 +236,10 @@ impl RissApp {
         let (history, history_notes) = HistoryData::load();
         startup_notes.extend(history_notes);
         let window_mode = WindowMode::from_settings(&settings);
+        let (app_loader, force_reload) = spawn_app_loader(egui_ctx);
         let mut app = Self {
             query: String::new(),
+            discovered: Vec::new(),
             all_apps: Vec::new(),
             apps: Vec::new(),
             results: Vec::new(),
@@ -195,14 +250,14 @@ impl RissApp {
                 let ctx = egui_ctx.clone();
                 SearchWorker::new(move || ctx.request_repaint())
             },
-            app_loader: {
-                let ctx = egui_ctx.clone();
-                AppLoader::new(load_app_entries, move || ctx.request_repaint())
-            },
+            app_loader,
+            force_reload,
             expected_search_generation: 0,
             applied_search_generation: 0,
             #[cfg(test)]
             ignore_loader: false,
+            #[cfg(test)]
+            loader_requests: 0,
             picker_searcher: KissSearcher::new(),
             max_result_count: None,
             history,
@@ -253,12 +308,53 @@ impl RissApp {
     /// crossing JNI into `LauncherApps` (Android) must never run inside an
     /// egui frame. The answer is picked up in [`Self::poll_workers`].
     fn reload_apps(&mut self) {
+        #[cfg(test)]
+        {
+            self.loader_requests += 1;
+        }
+        self.force_reload.store(true, Ordering::Release);
         self.app_loader.request();
     }
 
-    /// `AppProvider`'s loader finishing: stamp the user's data onto the
-    /// entries, then rebuild the search index.
-    fn apply_loaded_apps(&mut self, mut apps: Vec<AppEntry>) {
+    /// Rescan only if the installed package set changed since the last scan.
+    ///
+    /// Called when the launcher window regains focus, which is when a user
+    /// comes back from installing or removing something. Nothing about this
+    /// runs on the UI thread: the token is read on the loader thread, and an
+    /// unchanged token answers `None` without walking a single package.
+    fn reload_apps_if_changed(&mut self) {
+        #[cfg(test)]
+        {
+            self.loader_requests += 1;
+        }
+        self.app_loader.request();
+    }
+
+    /// `AppProvider`'s loader finishing: keep the raw list, then derive the
+    /// visible one from it.
+    fn apply_loaded_apps(&mut self, apps: Vec<AppEntry>) {
+        self.discovered = apps;
+        self.rederive_apps();
+    }
+
+    /// Re-derive `all_apps`, `apps` and the search index from the cached
+    /// discovery and the user's data, without touching the filesystem, JNI
+    /// or the loader thread.
+    ///
+    /// This is the path for every change that does not change the installed
+    /// package set: a launch, a favorite, Reset usage rank, Clear history, a
+    /// tag/alias/icon edit, an exclusion toggle, leaving Settings. KISS does
+    /// the same by editing the in-memory pojo (`Pojo.setName`,
+    /// `PojoWithTags.setTags`, `AppPojo.setExcluded`) and reloading
+    /// `AppProvider` only from `LauncherApps.Callback`. RISS used to call
+    /// `reload_apps()` for all of these -- a full XDG walk or a JNI round trip
+    /// per package -- and the edit only became visible once that scan landed.
+    ///
+    /// Starting from `discovered` instead of patching `all_apps` is what makes
+    /// an edit reversible: an alias that is reset or custom tags that are
+    /// cleared fall back to the discovered value (#58).
+    fn rederive_apps(&mut self) {
+        let mut apps = self.discovered.clone();
         for app in &mut apps {
             app.launch_count = self.history.get_launch_count(&app.exec);
             app.last_launched = self.history.get_last_launched(&app.exec);
@@ -277,6 +373,8 @@ impl RissApp {
             }
         }
         self.all_apps = apps;
+        // Rebuilding the index is what makes the change *visible*: the rows
+        // the UI paints for a query come from `index`, not from `apps`.
         self.rebuild_index();
     }
 
@@ -395,8 +493,8 @@ impl RissApp {
         #[cfg(not(test))]
         let loader_enabled = true;
         if loader_enabled {
-            if let Some(loaded) = self.app_loader.poll() {
-                self.apply_loaded_apps(loaded.entries);
+            if let Some(Some(entries)) = self.app_loader.poll().map(|loaded| loaded.entries) {
+                self.apply_loaded_apps(entries);
             }
         }
         if let Some(outcome) = self.search_worker.poll(self.data_generation) {
@@ -789,28 +887,27 @@ impl RissApp {
         self.set_excluded_from_search(entry, excluded);
     }
 
-    /// Stamp usage onto both app lists without walking packages again.
-    ///
-    /// KISS updates the in-memory pojo. `PackageManager` is re-queried only
-    /// from `LauncherApps.Callback`. `reload_apps` here was a full XDG or JNI
-    /// walk on every launch — slower than the Java launcher, and the reason
-    /// `apps` could drift from `all_apps`.
-    fn reapply_usage(&mut self) {
-        for app in &mut self.all_apps {
-            app.launch_count = self.history.get_launch_count(&app.exec);
-            app.last_launched = self.history.get_last_launched(&app.exec);
-            app.is_favorite = self.history.is_favorite(&app.exec);
-        }
-        // Rebuilding the index is what makes the change *visible*: the rows
-        // the UI paints come from `index`, not from `apps`, so stamping the
-        // two Vecs and stopping there would leave a freshly starred app
-        // showing a hollow star until the next disk rescan.
-        //
-        // No I/O happens here -- `rebuild_index` only re-derives the
-        // exclusion filter and the normalized names from `all_apps`, which
-        // is why a launch can afford it and a package change cannot be
-        // skipped.
-        self.rebuild_index();
+    /// The tag editor's Save. Custom tags replace the discovered ones; an
+    /// empty list removes them, and the discovered tags come back.
+    fn save_tags(&mut self, exec: &str, tags: Vec<String>) {
+        self.history.set_tags(exec, tags);
+        self.save_history();
+        self.rederive_apps();
+    }
+
+    /// The rename editor's Save and Reset. An empty alias restores the
+    /// discovered name.
+    fn save_alias(&mut self, exec: &str, alias: String) {
+        self.history.set_alias(exec, alias);
+        self.save_history();
+        self.rederive_apps();
+    }
+
+    /// The row menu's "Reset usage rank".
+    fn reset_rank(&mut self, exec: &str) {
+        self.history.reset_rank(exec);
+        self.save_history();
+        self.rederive_apps();
     }
 
     fn launch_exec(&mut self, exec: &str) {
@@ -834,7 +931,7 @@ impl RissApp {
                 self.query.clear();
                 self.show_all_apps = false;
                 self.show_hidden = false;
-                self.reapply_usage();
+                self.rederive_apps();
                 self.set_status(format!("Opened {}", name));
                 if self.settings.enabled("hide-keyboard") {
                     self.surrender_search_focus = true;
@@ -938,8 +1035,7 @@ impl RissApp {
                 if let Some(entry) = entry {
                     self.set_excluded_from_search(&entry, false);
                     self.set_status(format!("{} restored to results", self.display_name(&entry)));
-                    self.reload_apps();
-                    self.update_results();
+                    self.rederive_apps();
                 }
             }
         }
@@ -960,7 +1056,7 @@ impl RissApp {
         let favorited = self.history.toggle_favorite(exec);
         let name = self.favorite_display_name(exec);
         self.save_history();
-        self.reapply_usage();
+        self.rederive_apps();
         self.set_status(if favorited {
             format!("{name} was added to favorites")
         } else {
@@ -1105,9 +1201,14 @@ impl eframe::App for RissApp {
         // Worker answers first, before anything is laid out: the frame paints
         // a cached list, it never searches or loads.
         self.poll_workers();
+        // Back from an installer or a package manager: look for package
+        // changes, KISS's `LauncherApps.Callback` without the callback.
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.reload_apps_if_changed();
+        }
         let p = Palette::from_settings(&self.settings);
         self.apply_visuals(ctx, p);
-        self.icons.begin_frame();
+        self.icons.begin_frame(ctx);
         self.handle_keys(ctx);
         if self.first_frame {
             self.first_frame = false;
@@ -1156,8 +1257,9 @@ impl eframe::App for RissApp {
             Screen::Settings => self.show_settings(ctx, p),
             Screen::Favorites => self.show_favorites_screen(ctx, p),
         }
-        // Rows that missed the icon decode budget ask for one more pass.
-        if self.icons.take_pending() || self.fling_velocity.abs() > 1.0 {
+        // Icons need no repaint loop here: the decoder thread wakes the UI
+        // when one is ready. A wheel fling still animates frame by frame.
+        if self.fling_velocity.abs() > 1.0 {
             ctx.request_repaint();
         }
         if self.status_message.is_some() {
@@ -1283,14 +1385,70 @@ impl RissApp {
     /// What the star button does.
     pub(crate) fn toggle_favorite_for_test(&mut self, exec: &str) {
         self.history.toggle_favorite(exec);
-        self.reapply_usage();
+        self.rederive_apps();
     }
 
     /// What a launch records.
     pub(crate) fn record_query_launch_for_test(&mut self, query: &str, exec: &str) {
         self.history.record_launch(exec);
         self.history.record_launch_for_query(query, exec);
-        self.reapply_usage();
+        self.rederive_apps();
+    }
+
+    /// What the tag editor's Save does.
+    pub(crate) fn save_tags_for_test(&mut self, exec: &str, tags: &[&str]) {
+        self.save_tags(exec, tags.iter().map(|t| t.to_string()).collect());
+    }
+
+    /// What the rename editor's Save (or, with "", Reset) does.
+    pub(crate) fn save_alias_for_test(&mut self, exec: &str, alias: &str) {
+        self.save_alias(exec, alias.to_string());
+    }
+
+    /// What the row menu's "Reset usage rank" does.
+    pub(crate) fn reset_rank_for_test(&mut self, exec: &str) {
+        self.reset_rank(exec);
+    }
+
+    /// What the row menu's "Exclude from results" does.
+    pub(crate) fn exclude_for_test(&mut self, exec: &str, excluded: bool) {
+        let entry = self
+            .all_apps
+            .iter()
+            .find(|a| a.exec == exec)
+            .cloned()
+            .expect("installed app");
+        self.set_excluded_from_search(&entry, excluded);
+        self.rederive_apps();
+    }
+
+    /// What a successful launch does, minus spawning the process.
+    pub(crate) fn record_launch_for_test(&mut self, exec: &str) {
+        self.history.record_launch(exec);
+        self.rederive_apps();
+    }
+
+    /// The usage stamped on the app the lists are built from.
+    pub(crate) fn launch_count_for_test(&self, exec: &str) -> u32 {
+        self.all_apps
+            .iter()
+            .find(|a| a.exec == exec)
+            .map_or(0, |a| a.launch_count)
+    }
+
+    /// Execs in the visible (exclusion-filtered) list.
+    pub(crate) fn visible_execs_for_test(&self) -> Vec<String> {
+        self.apps.iter().map(|a| a.exec.clone()).collect()
+    }
+
+    /// How many package scans the app asked the loader for.
+    pub(crate) fn loader_requests_for_test(&self) -> usize {
+        self.loader_requests
+    }
+
+    /// What regaining window focus does.
+    pub(crate) fn window_focused_for_test(&mut self) {
+        self.reload_apps_if_changed();
     }
 
     /// What the settings screen does.

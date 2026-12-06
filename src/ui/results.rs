@@ -229,8 +229,9 @@ impl RissApp {
         }
 
         // KISS binds only the visible children of its ListView. IconCache
-        // already stops a flick from decoding every PNG; this stops the flick
-        // from *building* every row. That second half is the scroll latency.
+        // keeps icon decoding off this thread entirely (KISS's
+        // `AsyncSetImage`); this stops the flick from *building* every row.
+        // Together they are the scroll latency.
         let row_height = self.result_row_pitch(ui);
         let total = self.results.len();
         self.reveal_selection(ui, row_height);
@@ -791,7 +792,7 @@ impl RissApp {
             } else {
                 format!("{} hidden from results", shown_name)
             });
-            self.reload_apps();
+            self.rederive_apps();
         }
         if toggle_history_exclusion {
             let entry = result.entry.clone();
@@ -841,9 +842,7 @@ impl RissApp {
         }
         if reset_rank {
             let exec = result.entry.exec.clone();
-            self.history.reset_rank(&exec);
-            self.save_history();
-            self.reapply_usage();
+            self.reset_rank(&exec);
             self.set_status("Usage rank reset");
         }
         if copy_name {
@@ -907,10 +906,8 @@ impl RissApp {
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .collect();
-                        self.history.set_tags(exec, tags);
-                        self.save_history();
                         self.editing_tags = None;
-                        self.reload_apps();
+                        self.save_tags(exec, tags);
                     }
                     if ui.button("Cancel").clicked() {
                         self.editing_tags = None;
@@ -935,17 +932,13 @@ impl RissApp {
                         || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         let alias = self.alias_input.trim().to_owned();
-                        self.history.set_alias(exec, alias);
-                        self.save_history();
                         self.editing_alias = None;
-                        self.reload_apps();
+                        self.save_alias(exec, alias);
                         self.set_status("App renamed");
                     }
                     if ui.button("Reset").clicked() {
-                        self.history.set_alias(exec, String::new());
-                        self.save_history();
                         self.editing_alias = None;
-                        self.reload_apps();
+                        self.save_alias(exec, String::new());
                         self.set_status("Name reset to default");
                     }
                     if ui.button("Cancel").clicked() {
@@ -975,7 +968,7 @@ impl RissApp {
                         self.save_history();
                         self.icons.clear();
                         self.editing_icon = None;
-                        self.reload_apps();
+                        self.rederive_apps();
                         self.set_status("Custom icon set");
                     }
                     if ui.button("Reset").clicked() {
@@ -983,7 +976,7 @@ impl RissApp {
                         self.save_history();
                         self.icons.clear();
                         self.editing_icon = None;
-                        self.reload_apps();
+                        self.rederive_apps();
                         self.set_status("Icon reset to default");
                     }
                     if ui.button("Cancel").clicked() {
