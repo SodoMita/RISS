@@ -354,7 +354,12 @@ pub(super) struct IconCache {
     /// Keys handed to the decoder and not answered yet, so a row that stays
     /// on screen does not queue its icon again every frame.
     in_flight: HashSet<String>,
-    /// Bumped by [`Self::clear`]; an answer from before the bump is dropped.
+    /// Textures still shown but due for a fresh decode after a package
+    /// change ([`Self::refresh`]). The old picture stays until the new one
+    /// lands, so a reload does not flash every row to its placeholder.
+    stale: HashSet<String>,
+    /// Bumped by [`Self::clear`] and [`Self::refresh`]; an answer from before
+    /// the bump is dropped.
     epoch: u64,
     /// Started on the first request, so a screen without icons (or a test)
     /// never spawns the thread.
@@ -374,6 +379,7 @@ impl IconCache {
             textures: HashMap::new(),
             missing: HashSet::new(),
             in_flight: HashSet::new(),
+            stale: HashSet::new(),
             epoch: 0,
             decoder: None,
             loader,
@@ -395,6 +401,7 @@ impl IconCache {
                 continue;
             }
             self.in_flight.remove(&done.key);
+            self.stale.remove(&done.key);
             match done.pixels {
                 Some((width, height, rgba)) => {
                     let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
@@ -406,6 +413,7 @@ impl IconCache {
                     self.textures.insert(done.key, texture);
                 }
                 None => {
+                    self.textures.remove(&done.key);
                     self.missing.insert(done.key);
                 }
             }
@@ -422,6 +430,24 @@ impl IconCache {
     /// Drop every cached texture, e.g. after an icon setting changed.
     pub(super) fn clear(&mut self) {
         self.textures.clear();
+        self.stale.clear();
+        self.forget_pending();
+    }
+
+    /// The installed packages changed: an updated app may ship a new icon
+    /// under the same key (on Android the key is the package name), and a
+    /// newly installed one may provide an icon that was missing. Re-decode
+    /// whatever is shown, in the background, keeping the current picture on
+    /// screen until its replacement is ready -- KISS's `IconsHandler` drops
+    /// its cache entries on package changes the same way.
+    pub(super) fn refresh(&mut self) {
+        self.stale = self.textures.keys().cloned().collect();
+        self.forget_pending();
+    }
+
+    /// Forget missing icons and requests in flight, and refuse every answer
+    /// still on its way.
+    fn forget_pending(&mut self) {
         self.missing.clear();
         self.in_flight.clear();
         self.epoch = self.epoch.wrapping_add(1);
@@ -435,12 +461,19 @@ impl IconCache {
     /// or for now (the decode is queued and the UI is woken when it lands).
     pub(super) fn texture(&mut self, ctx: &egui::Context, entry: &AppEntry) -> Option<TextureId> {
         let key = icon_key(entry);
-        if let Some(texture) = self.textures.get(key) {
-            return Some(texture.id());
+        let shown = self.textures.get(key).map(TextureHandle::id);
+        if shown.is_some() && !self.stale.contains(key) {
+            return shown;
         }
         if self.missing.contains(key) || self.in_flight.contains(key) {
-            return None;
+            return shown;
         }
+        self.request(ctx, key, entry);
+        shown
+    }
+
+    /// Queue a decode of `entry`'s icon on the decoder thread.
+    fn request(&mut self, ctx: &egui::Context, key: &str, entry: &AppEntry) {
         let loader = &self.loader;
         let decoder = self
             .decoder
@@ -451,7 +484,6 @@ impl IconCache {
             epoch: self.epoch,
         });
         self.in_flight.insert(key.to_owned());
-        None
     }
 }
 
@@ -488,42 +520,73 @@ mod cache_tests {
         entry
     }
 
-    fn red_square() -> IconPixels {
-        (2, 2, [255u8, 0, 0, 255].repeat(4))
+    fn square(red: u8) -> IconPixels {
+        (2, 2, [red, 0, 0, 255].repeat(4))
     }
 
-    /// Run frames until `entry` has a texture (or a verdict), like the UI.
+    /// A latch a test opens to release the decoder thread.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Gate {
+        fn wait(&self) {
+            let (open, cv) = &*self.0;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            let (open, cv) = &*self.0;
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    /// Block until `counter` reaches `want` (the decoder got that far).
+    fn wait_for(counter: &AtomicUsize, want: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while counter.load(Ordering::SeqCst) < want {
+            assert!(Instant::now() < deadline, "the decoder never got there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Run frames until `entry`'s request is answered, like the UI does.
     fn settle(cache: &mut IconCache, ctx: &egui::Context, entry: &AppEntry) -> Option<TextureId> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        cache.texture(ctx, entry);
+        while cache.in_flight.contains(icon_key(entry)) {
+            assert!(Instant::now() < deadline, "the decoder never answered");
+            std::thread::sleep(Duration::from_millis(1));
             cache.begin_frame(ctx);
-            if let Some(id) = cache.texture(ctx, entry) {
-                return Some(id);
-            }
-            if !cache.is_loading() || Instant::now() > deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
         }
+        cache.texture(ctx, entry)
     }
 
     #[test]
     fn a_slow_decode_never_blocks_the_frame() {
         let ctx = egui::Context::default();
-        let mut cache = IconCache::with_loader(Arc::new(|_: &AppEntry| {
-            std::thread::sleep(Duration::from_millis(300));
-            Some(red_square())
+        let gate = Gate::default();
+        let worker_gate = gate.clone();
+        let mut cache = IconCache::with_loader(Arc::new(move |_: &AppEntry| {
+            // Held until the test has measured the frame: as slow as it gets.
+            worker_gate.wait();
+            Some(square(255))
         }));
         let started = Instant::now();
         assert!(cache.texture(&ctx, &entry("slow")).is_none());
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "the frame waited {:?} for a decode",
-            started.elapsed()
-        );
+        let frame = started.elapsed();
         assert!(cache.is_loading());
+        gate.open();
         assert!(settle(&mut cache, &ctx, &entry("slow")).is_some());
         assert!(!cache.is_loading());
+        // Generous: the frame only spawns a thread and pushes onto a queue.
+        assert!(
+            frame < Duration::from_secs(1),
+            "the frame waited {frame:?} for a decode"
+        );
     }
 
     #[test]
@@ -533,7 +596,7 @@ mod cache_tests {
         let counter = Arc::clone(&calls);
         let mut cache = IconCache::with_loader(Arc::new(move |e: &AppEntry| {
             counter.fetch_add(1, Ordering::SeqCst);
-            (e.icon != "absent").then(red_square)
+            (e.icon != "absent").then(|| square(255))
         }));
         // A row that stays on screen asks every frame while the decode runs.
         for _ in 0..50 {
@@ -561,25 +624,23 @@ mod cache_tests {
     #[test]
     fn an_answer_from_before_clear_is_dropped() {
         let ctx = egui::Context::default();
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_gate = Arc::clone(&gate);
+        let gate = Gate::default();
+        let worker_gate = gate.clone();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let done = Arc::clone(&finished);
         let mut cache = IconCache::with_loader(Arc::new(move |_: &AppEntry| {
-            let (open, cv) = &*worker_gate;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
-            }
-            Some(red_square())
+            worker_gate.wait();
+            done.fetch_add(1, Ordering::SeqCst);
+            Some(square(255))
         }));
         assert!(cache.texture(&ctx, &entry("icon")).is_none());
         // The custom icon changes while the old decode is still running.
         cache.clear();
-        {
-            let (open, cv) = &*gate;
-            *open.lock().unwrap() = true;
-            cv.notify_all();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        gate.open();
+        wait_for(&finished, 1);
+        // The answer is on the channel by now (it is sent right after the
+        // loader returns); give the send a moment, then drain it.
+        std::thread::sleep(Duration::from_millis(20));
         cache.begin_frame(&ctx);
         assert!(
             cache.textures.is_empty(),
@@ -587,6 +648,7 @@ mod cache_tests {
         );
         // Asking again decodes afresh.
         assert!(settle(&mut cache, &ctx, &entry("icon")).is_some());
+        assert_eq!(finished.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -594,35 +656,75 @@ mod cache_tests {
         let ctx = egui::Context::default();
         let order = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&order);
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_gate = Arc::clone(&gate);
+        let gate = Gate::default();
+        let worker_gate = gate.clone();
+        let started = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::clone(&started);
         let mut cache = IconCache::with_loader(Arc::new(move |e: &AppEntry| {
             if e.icon == "first" {
                 // Hold the decoder until every other request is queued.
-                let (open, cv) = &*worker_gate;
-                let mut open = open.lock().unwrap();
-                while !*open {
-                    open = cv.wait(open).unwrap();
-                }
+                first_started.fetch_add(1, Ordering::SeqCst);
+                worker_gate.wait();
             }
             seen.lock().unwrap().push(e.icon.clone());
-            Some(red_square())
+            Some(square(255))
         }));
         cache.texture(&ctx, &entry("first"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(&started, 1);
         for name in ["scrolled-past", "on-screen"] {
             cache.texture(&ctx, &entry(name));
         }
-        {
-            let (open, cv) = &*gate;
-            *open.lock().unwrap() = true;
-            cv.notify_all();
-        }
+        gate.open();
         assert!(settle(&mut cache, &ctx, &entry("scrolled-past")).is_some());
         assert_eq!(
             *order.lock().unwrap(),
             vec!["first", "on-screen", "scrolled-past"],
             "rows requested last are the rows on screen now"
         );
+    }
+
+    #[test]
+    fn refresh_keeps_the_old_picture_until_the_new_one_lands() {
+        let ctx = egui::Context::default();
+        let version = Arc::new(AtomicUsize::new(0));
+        let current = Arc::clone(&version);
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&decodes);
+        let mut cache = IconCache::with_loader(Arc::new(move |_: &AppEntry| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some(square(current.load(Ordering::SeqCst) as u8))
+        }));
+        let old = settle(&mut cache, &ctx, &entry("app")).expect("decoded");
+
+        // The app is updated with a new icon under the same key.
+        version.store(1, Ordering::SeqCst);
+        cache.refresh();
+        assert_eq!(
+            cache.texture(&ctx, &entry("app")),
+            Some(old),
+            "the old picture stays while the new one decodes"
+        );
+        let new = settle(&mut cache, &ctx, &entry("app")).expect("re-decoded");
+        assert_ne!(new, old, "the updated icon replaced the old texture");
+        assert_eq!(decodes.load(Ordering::SeqCst), 2);
+        // ... and it is not decoded a third time.
+        cache.begin_frame(&ctx);
+        cache.texture(&ctx, &entry("app"));
+        cache.begin_frame(&ctx);
+        assert_eq!(decodes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn refresh_retries_icons_that_were_missing() {
+        let ctx = egui::Context::default();
+        let installed = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&installed);
+        let mut cache = IconCache::with_loader(Arc::new(move |_: &AppEntry| {
+            (flag.load(Ordering::SeqCst) == 1).then(|| square(9))
+        }));
+        assert!(settle(&mut cache, &ctx, &entry("late")).is_none());
+        installed.store(1, Ordering::SeqCst);
+        cache.refresh();
+        assert!(settle(&mut cache, &ctx, &entry("late")).is_some());
     }
 }

@@ -6,6 +6,7 @@ use jni::JNIEnv;
 use log::{error, info};
 use once_cell::sync::OnceCell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 use winit::platform::android::activity::AndroidApp;
 
@@ -111,7 +112,11 @@ pub fn discover_apps_jni() -> Vec<AppEntry> {
         }
     };
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jobject) };
-    let mut env = match vm.attach_current_thread() {
+    // The loader thread lives as long as the process and comes back here on
+    // every rescan: attach it once instead of creating and tearing down a
+    // Java thread per scan. Every reference below lives in a local frame, so
+    // nothing accumulates on the permanently attached thread.
+    let mut env = match vm.attach_current_thread_permanently() {
         Ok(env) => env,
         Err(e) => {
             error!("Failed to attach thread: {:?}", e);
@@ -151,11 +156,12 @@ fn discover_with_package_manager(env: &mut JNIEnv, activity: &JObject) -> Vec<Ap
         }
     };
 
-    if let Some(apps) = discover_launcher_activities(env, &pm) {
+    if let Some(apps) = discover_launcher_activities(env, &pm).filter(|apps| !apps.is_empty()) {
         return apps;
     }
-    // The single query failed (it should not): fall back to the old
-    // per-package walk rather than showing an empty drawer.
+    // The single query failed or found nothing (it should not -- this very
+    // launcher answers it): fall back to the old per-package walk rather
+    // than showing an empty drawer.
     clear_exception(env);
     error!("queryIntentActivities failed; falling back to the per-package walk");
     discover_installed_applications(env, &pm)
@@ -443,11 +449,20 @@ fn process_app_info(env: &mut JNIEnv, pm: &JObject, app_info: &JObject) -> Optio
     Some(build_entry(env, app_info, package_name, name))
 }
 
-/// `PackageManager.getChangedPackages(0).getSequenceNumber()`: a counter the
-/// system bumps on every install, removal, update or enable-state change
-/// (API 26+). Comparing it with the value read at the last scan tells
-/// whether a rescan can find anything, which is the question KISS gets
-/// answered by `LauncherApps.Callback`.
+/// The package-change sequence number seen last, the argument for the next
+/// `getChangedPackages` call.
+static LAST_CHANGE_SEQUENCE: AtomicI32 = AtomicI32::new(0);
+
+/// `PackageManager`'s package-change sequence number (API 26+): a counter the
+/// system bumps on every install, removal, update or enable-state change.
+/// Comparing it with the value read at the last scan tells whether a rescan
+/// can find anything, which is the question KISS gets answered by
+/// `LauncherApps.Callback`.
+///
+/// Asked incrementally: `getChangedPackages(last)` returns `null` when
+/// nothing changed since `last`, so the usual answer allocates nothing on the
+/// Java side. Asking with 0 every time would build the list of every package
+/// changed since boot on each check.
 ///
 /// `None` on API 21-25, where the method does not exist, and on any JNI
 /// failure: the caller then rescans, which is always correct.
@@ -459,17 +474,8 @@ pub fn package_change_sequence() -> Option<u64> {
     }
     let vm = unsafe { jni::JavaVM::from_raw(vm_ptr).ok()? };
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jobject) };
-    let mut env = vm.attach_current_thread().ok()?;
-
-    let sdk = env
-        .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
-        .and_then(|value| value.i())
-        .unwrap_or(0);
-    clear_exception(&mut env);
-    if sdk < 26 {
-        return None;
-    }
-
+    // Runs on the loader thread, like discovery; see `discover_apps_jni`.
+    let mut env = vm.attach_current_thread_permanently().ok()?;
     let result = env
         .with_local_frame(8, |env| {
             Ok::<_, jni::errors::Error>(read_change_sequence(env, &activity))
@@ -480,7 +486,26 @@ pub fn package_change_sequence() -> Option<u64> {
     result
 }
 
+/// `Build.VERSION.SDK_INT`, read once.
+fn sdk_int(env: &mut JNIEnv) -> i32 {
+    static SDK_INT: OnceCell<i32> = OnceCell::new();
+    if let Some(sdk) = SDK_INT.get() {
+        return *sdk;
+    }
+    let sdk = env
+        .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
+        .and_then(|value| value.i());
+    clear_exception(env);
+    match sdk {
+        Ok(sdk) => *SDK_INT.get_or_init(|| sdk),
+        Err(_) => 0,
+    }
+}
+
 fn read_change_sequence(env: &mut JNIEnv, activity: &JObject) -> Option<u64> {
+    if sdk_int(env) < 26 {
+        return None;
+    }
     let pm = env
         .call_method(
             activity,
@@ -494,25 +519,27 @@ fn read_change_sequence(env: &mut JNIEnv, activity: &JObject) -> Option<u64> {
     if pm.is_null() {
         return None;
     }
+    let last = LAST_CHANGE_SEQUENCE.load(Ordering::Acquire);
     let changed = env
         .call_method(
             &pm,
             "getChangedPackages",
             "(I)Landroid/content/pm/ChangedPackages;",
-            &[JValue::Int(0)],
+            &[JValue::Int(last)],
         )
         .ok()?
         .l()
         .ok()?;
-    // `null` means nothing changed since boot: sequence 0.
+    // `null`: nothing changed since `last`.
     if changed.is_null() {
-        return Some(0);
+        return Some(last as u32 as u64);
     }
     let sequence = env
         .call_method(&changed, "getSequenceNumber", "()I", &[])
         .ok()?
         .i()
         .ok()?;
+    LAST_CHANGE_SEQUENCE.store(sequence, Ordering::Release);
     Some(sequence as u32 as u64)
 }
 
@@ -567,7 +594,10 @@ pub fn load_app_icon_jni(package_name: &str) -> Option<IconPixels> {
 
     let vm = unsafe { jni::JavaVM::from_raw(vm_ptr).ok()? };
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jobject) };
-    let mut env = vm.attach_current_thread().ok()?;
+    // Called on the icon decoder thread, once per icon: attach it once
+    // rather than creating a Java thread per decode. The render runs in a
+    // local frame, so no reference outlives the call.
+    let mut env = vm.attach_current_thread_permanently().ok()?;
     let result = env
         .with_local_frame(32, |env| {
             Ok::<_, jni::errors::Error>(render_app_icon(env, &activity, package_name))
@@ -576,7 +606,7 @@ pub fn load_app_icon_jni(package_name: &str) -> Option<IconPixels> {
         .flatten();
 
     // A package can disappear between discovery and rendering. Do not leave a
-    // Java exception pending on the UI thread if that happens.
+    // Java exception pending on the thread if that happens.
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }

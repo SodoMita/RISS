@@ -248,8 +248,21 @@ impl<T: Send + 'static> AppLoader<T> {
 
     /// Newest loaded app list, if one arrived. Older ones are discarded.
     pub fn poll(&self) -> Option<Loaded<T>> {
+        self.poll_where(|_| true)
+    }
+
+    /// Newest answer for which `useful` holds; every other answer that
+    /// arrived is discarded.
+    ///
+    /// For a loader whose jobs may answer "nothing to do" (a change check
+    /// that found no change): a newer such answer must not hide an older
+    /// real one that arrived in the same frame.
+    pub fn poll_where(&self, useful: impl Fn(&T) -> bool) -> Option<Loaded<T>> {
         let mut best: Option<Loaded<T>> = None;
         while let Ok(loaded) = self.rx.try_recv() {
+            if !useful(&loaded.entries) {
+                continue;
+            }
             match &best {
                 Some(prev) if prev.generation >= loaded.generation => {}
                 _ => best = Some(loaded),
@@ -458,5 +471,36 @@ mod tests {
         let got = got.expect("the loader never answered");
         assert!(got.generation <= last);
         assert_eq!(got.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_no_change_answer_does_not_hide_a_scan_that_landed_with_it() {
+        // Job 1 is the startup scan, job 2 a focus check that found nothing.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let loader: AppLoader<Option<Vec<AppEntry>>> = AppLoader::new(
+            move || (c.fetch_add(1, Ordering::SeqCst) == 0).then(|| vec![app("Scanned")]),
+            || {},
+        );
+        // Queue job 2 only after job 1 started, so it is not coalesced away.
+        loader.request();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the loader never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        loader.request();
+        while calls.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "the second job never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Both answers are on the channel (or about to be): the frame that
+        // collects them must keep the scan.
+        std::thread::sleep(Duration::from_millis(20));
+        let got = loader
+            .poll_where(Option::is_some)
+            .expect("the scan was dropped in favour of a no-change answer");
+        assert_eq!(got.generation, 1);
+        assert_eq!(got.entries.map(|apps| apps.len()), Some(1));
     }
 }

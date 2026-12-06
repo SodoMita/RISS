@@ -56,33 +56,69 @@ fn load_app_entries() -> Vec<AppEntry> {
 /// check found the installed package set unchanged since the last scan.
 type LoaderAnswer = Option<Vec<AppEntry>>;
 
-/// Build the provider-loading worker.
+/// Decides whether a loader job has to walk the packages.
 ///
 /// KISS reloads `AppProvider` from `LauncherApps.Callback`, i.e. only when a
 /// package actually changed. RISS has no such callback (#20), so it asks the
 /// platform for a cheap *package-state token* instead -- the application
 /// directories' modification times on Linux, `PackageManager`'s change
-/// sequence number on Android -- and rescans only when that token moved.
+/// sequence number on Android 8+ -- and rescans only when that token moved.
 /// A forced request (startup, a Linux uninstall) always rescans.
 ///
-/// The token is read *before* the scan, so a package installed while the scan
-/// runs moves the token past the stored one and is picked up next time.
+/// Where the platform cannot answer (Android 5-7: no change counter), every
+/// check would be a full rescan, and the launcher regains focus each time the
+/// user comes home. Those checks are rate-limited to one per
+/// [`Self::UNKNOWN_TOKEN_INTERVAL`].
+#[derive(Debug, Default)]
+struct ScanGate {
+    /// Token read before the last scan.
+    last_token: Option<u64>,
+    /// When the last scan started.
+    last_scan: Option<Instant>,
+}
+
+impl ScanGate {
+    const UNKNOWN_TOKEN_INTERVAL: Duration = Duration::from_secs(5);
+
+    fn should_scan(&self, forced: bool, token: Option<u64>, now: Instant) -> bool {
+        if forced || self.last_scan.is_none() {
+            return true;
+        }
+        match token {
+            Some(_) => token != self.last_token,
+            None => self
+                .last_scan
+                .is_none_or(|at| now.duration_since(at) >= Self::UNKNOWN_TOKEN_INTERVAL),
+        }
+    }
+
+    /// Record a scan. The token is the one read *before* scanning, so a
+    /// package installed while the scan runs moves the platform's token past
+    /// the stored one and is picked up by the next check.
+    fn record(&mut self, token: Option<u64>, now: Instant) {
+        self.last_token = token;
+        self.last_scan = Some(now);
+    }
+}
+
+/// Build the provider-loading worker, gated by a [`ScanGate`].
 fn spawn_app_loader(ctx: &egui::Context) -> (AppLoader<LoaderAnswer>, Arc<AtomicBool>) {
     let force = Arc::new(AtomicBool::new(true));
     let force_flag = Arc::clone(&force);
-    let last_token: Mutex<Option<u64>> = Mutex::new(None);
+    let gate: Mutex<ScanGate> = Mutex::default();
     let ctx = ctx.clone();
     let loader = AppLoader::new(
         move || {
             let forced = force_flag.swap(false, Ordering::AcqRel);
             let token = app_entry::package_state_token();
-            let mut last = last_token.lock().unwrap_or_else(|e| e.into_inner());
-            if !forced && token.is_some() && *last == token {
+            let now = Instant::now();
+            let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if !gate.should_scan(forced, token, now) {
                 return None;
             }
-            let apps = load_app_entries();
-            *last = token;
-            Some(apps)
+            gate.record(token, now);
+            drop(gate);
+            Some(load_app_entries())
         },
         move || ctx.request_repaint(),
     );
@@ -97,6 +133,13 @@ enum Deferred {
 /// How long the Uninstall action waits for its confirmation click before
 /// the first press expires.
 const UNINSTALL_CONFIRM_WINDOW: Duration = Duration::from_secs(6);
+
+/// How long to keep looking for a started uninstall to take effect. Long
+/// enough to type a password into `pkexec` and let the package manager run.
+const PACKAGE_WATCH_WINDOW: Duration = Duration::from_secs(120);
+
+/// How often to check for it meanwhile.
+const PACKAGE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -195,6 +238,12 @@ pub struct RissApp {
     /// "Uninstall" was first pressed. A destructive operation should not
     /// run on a single stray tap.
     pending_uninstall: Option<(String, Instant)>,
+    /// An uninstall is running in the background (package managers are
+    /// spawned, not awaited): the exec being removed, and when to stop
+    /// looking for its removal. See [`Self::tick_package_watch`].
+    package_watch: Option<(String, Instant)>,
+    /// When `tick_package_watch` last asked the loader for a change check.
+    last_package_check: Option<Instant>,
     /// Accumulating wheel fling. Positive increases the scroll offset.
     fling_velocity: f32,
     /// Arrow keys moved the highlight; reveal that row in the virtual list.
@@ -285,6 +334,8 @@ impl RissApp {
             osk: osk::OskTracker::new(egui_ctx),
             window_mode,
             pending_uninstall: None,
+            package_watch: None,
+            last_package_check: None,
             fling_velocity: 0.0,
             scroll_selection: false,
             list_generation: 0,
@@ -333,8 +384,50 @@ impl RissApp {
     /// `AppProvider`'s loader finishing: keep the raw list, then derive the
     /// visible one from it.
     fn apply_loaded_apps(&mut self, apps: Vec<AppEntry>) {
+        if self
+            .package_watch
+            .as_ref()
+            .is_some_and(|(exec, _)| !apps.iter().any(|a| a.exec == *exec))
+        {
+            self.package_watch = None;
+        }
         self.discovered = apps;
+        // A real package change: updated apps may carry new icons under the
+        // same key. Re-decode in the background, keeping the old pictures.
+        self.icons.refresh();
         self.rederive_apps();
+    }
+
+    /// An uninstall was started: keep checking for the package change until
+    /// the app is gone (or [`PACKAGE_WATCH_WINDOW`] runs out).
+    ///
+    /// Linux package managers are spawned, not awaited, and a `pkexec` prompt
+    /// may not take the window's focus, so neither the immediate rescan nor
+    /// the focus check is guaranteed to see the removal. The checks are
+    /// token-gated: until the package manager actually deletes the desktop
+    /// file, each one is a few `stat` calls on the loader thread.
+    fn watch_package_removal(&mut self, exec: &str) {
+        self.package_watch = Some((exec.to_owned(), Instant::now() + PACKAGE_WATCH_WINDOW));
+    }
+
+    /// One frame's share of [`Self::watch_package_removal`].
+    fn tick_package_watch(&mut self, ctx: &egui::Context) {
+        let Some((_, deadline)) = &self.package_watch else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= *deadline {
+            self.package_watch = None;
+            return;
+        }
+        if self
+            .last_package_check
+            .is_none_or(|at| now.duration_since(at) >= PACKAGE_WATCH_INTERVAL)
+        {
+            self.last_package_check = Some(now);
+            self.reload_apps_if_changed();
+        }
+        ctx.request_repaint_after(PACKAGE_WATCH_INTERVAL);
     }
 
     /// Re-derive `all_apps`, `apps` and the search index from the cached
@@ -493,7 +586,14 @@ impl RissApp {
         #[cfg(not(test))]
         let loader_enabled = true;
         if loader_enabled {
-            if let Some(Some(entries)) = self.app_loader.poll().map(|loaded| loaded.entries) {
+            // A change check that found nothing answers `None`; it must not
+            // shadow a real scan that landed in the same frame (the first
+            // focus event arrives while the startup scan is still running).
+            if let Some(Some(entries)) = self
+                .app_loader
+                .poll_where(Option::is_some)
+                .map(|loaded| loaded.entries)
+            {
                 self.apply_loaded_apps(entries);
             }
         }
@@ -1206,6 +1306,7 @@ impl eframe::App for RissApp {
         if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
             self.reload_apps_if_changed();
         }
+        self.tick_package_watch(ctx);
         let p = Palette::from_settings(&self.settings);
         self.apply_visuals(ctx, p);
         self.icons.begin_frame(ctx);
@@ -1446,6 +1547,21 @@ impl RissApp {
         self.loader_requests
     }
 
+    /// What a successful Linux uninstall starts.
+    pub(crate) fn watch_removal_for_test(&mut self, exec: &str) {
+        self.watch_package_removal(exec);
+    }
+
+    /// Still looking for a started uninstall to take effect?
+    pub(crate) fn watching_removal_for_test(&self) -> bool {
+        self.package_watch.is_some()
+    }
+
+    /// One frame's package-watch step.
+    pub(crate) fn tick_package_watch_for_test(&mut self, ctx: &egui::Context) {
+        self.tick_package_watch(ctx);
+    }
+
     /// What regaining window focus does.
     pub(crate) fn window_focused_for_test(&mut self) {
         self.reload_apps_if_changed();
@@ -1463,6 +1579,35 @@ impl RissApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_and_every_forced_load_scans() {
+        let now = Instant::now();
+        let mut gate = ScanGate::default();
+        assert!(gate.should_scan(false, Some(1), now), "nothing loaded yet");
+        gate.record(Some(1), now);
+        assert!(gate.should_scan(true, Some(1), now), "forced");
+    }
+
+    #[test]
+    fn a_check_scans_only_when_the_token_moved() {
+        let now = Instant::now();
+        let mut gate = ScanGate::default();
+        gate.record(Some(7), now);
+        assert!(!gate.should_scan(false, Some(7), now + Duration::from_secs(3600)));
+        assert!(gate.should_scan(false, Some(8), now));
+    }
+
+    #[test]
+    fn checks_without_a_token_are_rate_limited() {
+        // Android 5-7: no change counter, and focus returns every time the
+        // user comes home. A rescan on each would be the old behaviour.
+        let now = Instant::now();
+        let mut gate = ScanGate::default();
+        gate.record(None, now);
+        assert!(!gate.should_scan(false, None, now + Duration::from_secs(1)));
+        assert!(gate.should_scan(false, None, now + ScanGate::UNKNOWN_TOKEN_INTERVAL));
+    }
 
     fn history_row(exec: &str, name: &str, favorite: bool) -> SearchResult {
         let mut entry = AppEntry::virtual_entry(name, "", exec);

@@ -512,12 +512,33 @@ fn hash_dir_tree(dir: &Path, hasher: &mut impl std::hash::Hasher, depth: usize) 
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut subdirs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    // A directory's mtime moves when an entry is added, removed or renamed,
+    // not when a `.desktop` file is rewritten in place (a text editor saving
+    // into `~/.local/share/applications`, or a Flatpak update behind an
+    // export symlink). So each desktop file's own mtime is hashed too,
+    // following symlinks as `scan_directory` does. A few hundred `stat`s on
+    // the loader thread, on focus only.
+    let mut files: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        // `file_type` comes from the listing itself; only symlinks need a
+        // `stat` to see what they point at.
+        let is_dir = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => path.is_dir(),
+            Ok(kind) => kind.is_dir(),
+            Err(_) => false,
+        };
+        if is_dir {
+            subdirs.push(path);
+        } else if path.extension().is_some_and(|ext| ext == "desktop") {
+            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            files.push((path, modified));
+        }
+    }
     // `read_dir` order is unspecified; the token must not depend on it.
+    files.sort();
+    files.hash(hasher);
     subdirs.sort();
     for sub in subdirs {
         hash_dir_tree(&sub, hasher, depth + 1);
@@ -801,6 +822,38 @@ mod package_state_tests {
         tick();
         fs::remove_file(apps.join("new.desktop")).unwrap();
         assert_ne!(nested, dirs_state_token(&dirs), "a removal must be noticed");
+    }
+
+    #[test]
+    fn editing_a_desktop_file_in_place_moves_the_token() {
+        let root = temp_root("edit");
+        let apps = root.join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        let file = apps.join("app.desktop");
+        fs::write(&file, "[Desktop Entry]\nName=Old\n").unwrap();
+        let dirs = vec![apps.clone()];
+        let pin = |secs: u64| {
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        // Pin the times rather than rely on the filesystem's granularity.
+        pin(1_000_000);
+        let dir_mtime = fs::metadata(&apps).unwrap().modified().unwrap();
+        let before = dirs_state_token(&dirs);
+
+        fs::write(&file, "[Desktop Entry]\nName=New\n").unwrap();
+        pin(2_000_000);
+        assert_eq!(
+            fs::metadata(&apps).unwrap().modified().unwrap(),
+            dir_mtime,
+            "an in-place write leaves the directory alone"
+        );
+        assert_ne!(before, dirs_state_token(&dirs), "the edit must be noticed");
     }
 
     #[test]

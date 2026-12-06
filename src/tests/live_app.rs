@@ -395,3 +395,27 @@ fn regaining_focus_only_asks_the_loader_for_a_change_check() {
     app.window_focused_for_test();
     assert_eq!(app.loader_requests_for_test(), scans + 1);
 }
+
+#[test]
+fn a_started_uninstall_is_watched_until_the_app_is_gone() {
+    let mut app = launcher(sample_for("watch"));
+    let ctx = egui::Context::default();
+    let scans = app.loader_requests_for_test();
+    app.watch_removal_for_test("vbox-watch");
+
+    // Checks are paced: two frames in a row ask the loader once.
+    app.tick_package_watch_for_test(&ctx);
+    app.tick_package_watch_for_test(&ctx);
+    assert_eq!(app.loader_requests_for_test(), scans + 1);
+
+    // A scan that still lists the app keeps the watch going ...
+    app.install_apps_for_test(sample_for("watch"));
+    assert!(app.watching_removal_for_test());
+    // ... and the one without it ends the watch.
+    let remaining: Vec<AppEntry> = sample_for("watch")
+        .into_iter()
+        .filter(|a| a.exec != "vbox-watch")
+        .collect();
+    app.install_apps_for_test(remaining);
+    assert!(!app.watching_removal_for_test());
+}

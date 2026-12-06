@@ -825,6 +825,7 @@ impl RissApp {
                     match entry.uninstall() {
                         Ok(()) => {
                             self.reload_apps();
+                            self.watch_package_removal(&entry.exec);
                             self.set_status(format!("Uninstalling {}", shown_name));
                         }
                         Err(error) => self.set_status(error),
