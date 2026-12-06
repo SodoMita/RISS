@@ -626,15 +626,20 @@ mod cache_tests {
         let ctx = egui::Context::default();
         let gate = Gate::default();
         let worker_gate = gate.clone();
+        let started = Arc::new(AtomicUsize::new(0));
+        let begun = Arc::clone(&started);
         let finished = Arc::new(AtomicUsize::new(0));
         let done = Arc::clone(&finished);
         let mut cache = IconCache::with_loader(Arc::new(move |_: &AppEntry| {
+            begun.fetch_add(1, Ordering::SeqCst);
             worker_gate.wait();
             done.fetch_add(1, Ordering::SeqCst);
             Some(square(255))
         }));
         assert!(cache.texture(&ctx, &entry("icon")).is_none());
-        // The custom icon changes while the old decode is still running.
+        // The custom icon changes while the old decode is *running* (one
+        // still queued is simply cancelled and never answers).
+        wait_for(&started, 1);
         cache.clear();
         gate.open();
         wait_for(&finished, 1);
