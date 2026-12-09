@@ -24,6 +24,23 @@ pub fn builtin_web_providers() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// The name to show for a provider: a built-in provider's own spelling
+/// ("duckduckgo" is stored, "DuckDuckGo" is shown), a custom provider's name
+/// as the user typed it, or the stored value itself.
+pub fn provider_display_name(name: &str, custom: &str) -> String {
+    for item in custom.split(',') {
+        if let Some((custom_name, _)) = item.trim().split_once('|') {
+            if custom_name.trim().eq_ignore_ascii_case(name) {
+                return custom_name.trim().to_string();
+            }
+        }
+    }
+    builtin_web_providers()
+        .into_iter()
+        .find(|(built_in, _)| built_in.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_string(), |(built_in, _)| built_in.to_string())
+}
+
 /// Resolve the URL template for a provider, taking user-defined providers
 /// into account.
 ///
@@ -294,6 +311,22 @@ pub fn looks_like_math(query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_are_shown_with_their_own_spelling() {
+        assert_eq!(provider_display_name("duckduckgo", ""), "DuckDuckGo");
+        assert_eq!(
+            provider_display_name("stack overflow", ""),
+            "Stack Overflow"
+        );
+        assert_eq!(
+            provider_display_name("kagi", "Kagi|https://kagi.com/search?q={}"),
+            "Kagi"
+        );
+        assert_eq!(provider_display_name("unknown", ""), "unknown");
+        // The shown name still finds the template when the row is activated.
+        assert!(provider_template(&provider_display_name("google", ""), "").is_some());
+    }
 
     #[test]
     fn builds_provider_urls() {

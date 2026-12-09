@@ -144,7 +144,8 @@ impl RissApp {
                     let hint = if self.settings.enabled("pref-hide-search-bar-hint") {
                         ""
                     } else {
-                        "Search…"
+                        // KISS `ui_search_hint`: "Search apps, contacts, …".
+                        "Search apps, settings, …"
                     };
                     // White typed text and hint on the accent-filled bar
                     // (`weak_text_color` derives from this override too).

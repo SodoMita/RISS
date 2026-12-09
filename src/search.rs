@@ -122,10 +122,13 @@ pub fn display_name(app: &AppEntry, aliases: &HashMap<String, String>) -> String
 
 /// A web search result for `query`, using `template` as the URL of the
 /// provider (`{}` or `%s` is replaced by the encoded query).
+///
+/// Worded as KISS words it (`ui_item_search`: "Search %1$s for “%2$s”"),
+/// so the row says what activating it does.
 pub fn web_search_result(provider: &str, template: &str, query: &str) -> SearchResult {
     let url = crate::providers::provider_url(template, query);
     SearchResult {
-        entry: AppEntry::virtual_entry(&format!("“{}”", query), provider, &url),
+        entry: AppEntry::virtual_entry(&format!("Search {provider} for “{query}”"), "", &url),
         score: 400,
         match_type: MatchType::Provider,
         action: ResultAction::WebSearch {
@@ -369,6 +372,7 @@ mod tests {
     fn virtual_entries_carry_actions() {
         let web = web_search_result("DuckDuckGo", "https://duckduckgo.com/?q={}", "hi");
         assert!(web.entry.is_virtual());
+        assert_eq!(web.entry.name, "Search DuckDuckGo for “hi”");
         assert_eq!(
             web.action,
             ResultAction::WebSearch {

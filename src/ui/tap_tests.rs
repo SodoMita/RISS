@@ -684,3 +684,56 @@ fn a_long_list_opens_at_its_bottom_and_keeps_its_place() {
     let after = row_title_centres(&rig, "App ");
     assert_eq!(top(&before), top(&after), "a rebuilt list must not jump");
 }
+
+/// KISS's favorites bar is a grid with one span per favorite: the icons are
+/// spread evenly across the whole bar, not packed against its left edge.
+#[test]
+fn favorites_spread_evenly_across_the_bar() {
+    let mut rig = Rig::new(1.0);
+    rig.app.install_apps_for_test(forty_apps("", &[]));
+    for exec in [
+        EXEC.to_owned(),
+        format!("{EXEC}-1"),
+        format!("{EXEC}-2"),
+        format!("{EXEC}-3"),
+    ] {
+        rig.app.history.add_favorite(&exec);
+    }
+    rig.app.rederive_apps();
+    rig.app.show_all_apps = true;
+    rig.app.update_results();
+    rig.step(Vec::new());
+    rig.step(Vec::new());
+
+    let bar = panel_rect(&rig, "launcher-favorites");
+    let mut centres: Vec<f32> = rig
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if bar.contains(text.pos) && text.galley.text() == "A" => {
+                Some(text.visual_bounding_rect().center().x)
+            }
+            _ => None,
+        })
+        .collect();
+    centres.sort_by(f32::total_cmp);
+    eprintln!("bar {bar:?}, favorite centres {centres:?}");
+    assert_eq!(centres.len(), 4, "four favorites painted");
+    let gaps: Vec<f32> = centres.windows(2).map(|w| w[1] - w[0]).collect();
+    for gap in &gaps {
+        assert!(
+            (gap - gaps[0]).abs() <= 1.5,
+            "favorites are not evenly spaced: {centres:?}"
+        );
+    }
+    assert!(
+        gaps[0] * 4.0 >= bar.width() * 0.85,
+        "favorites are packed, not spread over the bar: {centres:?} in {bar:?}"
+    );
+    let left = centres[0] - bar.min.x;
+    let right = bar.max.x - centres[3];
+    assert!(
+        (left - right).abs() <= 3.0,
+        "the row is off centre: {left} left, {right} right"
+    );
+}

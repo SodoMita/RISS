@@ -28,14 +28,36 @@ impl RissApp {
         let mut action = None;
         let mut app_info_entry: Option<AppEntry> = None;
         let mut store_entry: Option<AppEntry> = None;
+        // KISS `Favorites.onFavoriteChange`: a `GridLayoutManager` with one
+        // span per favorite, so each favorite owns an equal share of the
+        // bar's width, icon centred, and the whole cell answers taps. Only
+        // when they no longer fit at icon size does the bar fall back to a
+        // packed, scrolling row.
+        let packed_pitch = icon_size + ui.spacing().item_spacing.x;
+        let bar_width = ui.available_width();
+        let cell = (bar_width / favorites.len() as f32).floor();
+        let spread = cell >= packed_pitch;
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 // One slot of the bar: what a drag has to cover to swap.
-                let pitch = icon_size + ui.spacing().item_spacing.x;
+                let pitch = if spread {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // Rounding the cells down leaves a few points over;
+                    // split them so the row stays centred.
+                    ui.add_space(((bar_width - cell * favorites.len() as f32) / 2.0).floor());
+                    cell
+                } else {
+                    packed_pitch
+                };
                 for (index, app) in favorites.iter().enumerate() {
                     let shown_name = self.display_name(app);
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::splat(icon_size), Sense::click());
+                    let slot = if spread {
+                        Vec2::new(cell, icon_size)
+                    } else {
+                        Vec2::splat(icon_size)
+                    };
+                    let (slot, response) = ui.allocate_exact_size(slot, Sense::click());
+                    let rect = egui::Rect::from_center_size(slot.center(), Vec2::splat(icon_size));
                     let response = response.on_hover_text(shown_name.as_str());
                     let icon_texture =
                         if !self.settings.enabled("icons-hide") && ui.is_rect_visible(rect) {
@@ -201,7 +223,7 @@ impl RissApp {
                 ui.add_space(32.0);
                 ui.label(
                     RichText::new(if self.query.is_empty() {
-                        "Swipe up for all apps".to_owned()
+                        self.empty_list_hint()
                     } else {
                         format!("No result for “{}”", self.query)
                     })

@@ -689,10 +689,11 @@ impl RissApp {
                             &shown, false,
                         ))
                     }
+                    // The quoted query ends the name ("Search X for “q”").
                     ResultAction::WebSearch { query, .. } if !query.is_empty() => result
                         .entry
                         .name
-                        .find(query.as_str())
+                        .rfind(query.as_str())
                         .map(|at| std::iter::once(at..at + query.len()).collect())
                         .unwrap_or_default(),
                     _ => Vec::new(),
@@ -926,12 +927,33 @@ impl RissApp {
     /// Web search row for `query` with the configured provider.
     fn web_search_result(&self, query: &str) -> SearchResult {
         let name = self.settings.value("default-search-provider");
-        let template = crate::providers::provider_template(
-            name,
-            self.settings.value("custom-search-provider-add"),
-        )
-        .unwrap_or_else(|| "https://duckduckgo.com/?q={}".to_string());
-        search::web_search_result(name, &template, query)
+        let custom = self.settings.value("custom-search-provider-add");
+        let template = crate::providers::provider_template(name, custom)
+            .unwrap_or_else(|| "https://duckduckgo.com/?q={}".to_string());
+        // Templates are looked up case-insensitively, so the shown spelling
+        // also works as the provider key when the row is activated.
+        let shown = crate::providers::provider_display_name(name, custom);
+        search::web_search_result(&shown, &template, query)
+    }
+
+    /// The empty list's hint: how to reach all apps with the current
+    /// settings. Upstream binds no gesture to the apps list by default
+    /// (swipe up shows the keyboard), so the ring button is the fallback.
+    fn empty_list_hint(&self) -> String {
+        const GESTURES: [(&str, &str); 5] = [
+            ("gesture-up", "Swipe up"),
+            ("gesture-down", "Swipe down"),
+            ("gesture-left", "Swipe left"),
+            ("gesture-right", "Swipe right"),
+            ("gesture-long-press", "Long-press"),
+        ];
+        GESTURES
+            .iter()
+            .find(|(key, _)| self.settings.value(key) == "display-apps")
+            .map_or_else(
+                || "Tap the round button for all apps".to_owned(),
+                |(_, gesture)| format!("{gesture} for all apps"),
+            )
     }
 
     /// The default (no-query) list, i.e. the history view (issue #22).
