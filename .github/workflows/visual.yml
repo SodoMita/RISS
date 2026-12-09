@@ -26,12 +26,16 @@ jobs:
           cp scripts/visual-check.sh /tmp/visual-check.sh
           git worktree add /tmp/base ${{ github.event.pull_request.base.sha }}
           (cd /tmp/base && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build) && cp target/debug/riss_launcher /tmp/riss-main
+          # Same target dir and package as main: make the PR sources newer so
+          # cargo does not reuse main's binary as "fresh".
+          find src -name '*.rs' -exec touch {} +
           cargo build && cp target/debug/riss_launcher /tmp/riss-pr
+          cmp -s /tmp/riss-main /tmp/riss-pr && echo '::error::PR binary equals main' || true
       - name: Screenshots
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          bash /tmp/visual-check.sh main /tmp/riss-main shots 400
+          bash /tmp/visual-check.sh main /tmp/riss-main shots 300
           bash /tmp/visual-check.sh pr /tmp/riss-pr shots 110
           for f in shots/*.log; do tail -n 5 "$f" | while IFS= read -r l; do echo "::notice::$(basename $f): ${l:0:300}"; done; done
       - name: Store screenshots as blobs
