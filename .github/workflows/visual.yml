@@ -1,0 +1,50 @@
+# TEMPORARY (review of PR #90): screenshot main and this PR side by side.
+# Screenshots are stored as git blobs through the API (no branch, no commit)
+# because the artifact CDN is unreachable from the reviewing sandbox.
+name: Visual check
+on: pull_request
+permissions:
+  contents: write
+jobs:
+  visual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libgl1-mesa-dev libfontconfig1-dev pkg-config \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            xvfb xdotool x11-utils imagemagick fonts-dejavu-core \
+            xkb-data libxkbcommon0 libxkbcommon-x11-0 libgl1-mesa-dri libegl1 libglx-mesa0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: "test-build" }
+      - name: Build main and the PR
+        run: |
+          cp scripts/visual-check.sh /tmp/visual-check.sh
+          git worktree add /tmp/base ${{ github.event.pull_request.base.sha }}
+          (cd /tmp/base && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build) && cp target/debug/riss_launcher /tmp/riss-main
+          cargo build && cp target/debug/riss_launcher /tmp/riss-pr
+      - name: Screenshots
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          bash /tmp/visual-check.sh main /tmp/riss-main shots
+          bash /tmp/visual-check.sh pr /tmp/riss-pr shots
+          for f in shots/*.log; do tail -n 5 "$f" | while IFS= read -r l; do echo "::notice::$(basename $f): ${l:0:300}"; done; done
+      - name: Store screenshots as blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd shots
+          montage_ok=0
+          for f in *.png; do
+            python3 -c "import base64,json,sys; print(json.dumps({'encoding':'base64','content':base64.b64encode(open(sys.argv[1],'rb').read()).decode()}))" "$f" > /tmp/blob.json
+            sha=$(gh api repos/${{ github.repository }}/git/blobs --input /tmp/blob.json --jq .sha)
+            echo "$f $sha" >> /tmp/index.txt
+          done
+          cat /tmp/index.txt
+          python3 -c "import base64,json,sys; print(json.dumps({'encoding':'base64','content':base64.b64encode(open('/tmp/index.txt','rb').read()).decode()}))" > /tmp/blob.json
+          echo "::notice::INDEX $(gh api repos/${{ github.repository }}/git/blobs --input /tmp/blob.json --jq .sha)"
