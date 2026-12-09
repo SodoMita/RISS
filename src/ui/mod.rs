@@ -265,6 +265,10 @@ pub struct RissApp {
     anchored_list: (String, bool, bool),
     /// How far above its bottom the result list was scrolled last frame.
     bottom_gap: f32,
+    /// The query `selected_index` was chosen under. A different query's
+    /// answer selects its best match again, so Enter after typing launches
+    /// what is shown lowest -- not whatever row the pointer last rested on.
+    selection_query: String,
     /// Height the non-virtual (editing) list's rows took last frame, to
     /// stack them against the bottom without a virtual list's arithmetic.
     editing_content_height: f32,
@@ -360,6 +364,7 @@ impl RissApp {
             anchored_generation: u64::MAX,
             anchored_list: (String::new(), false, false),
             bottom_gap: 0.0,
+            selection_query: String::new(),
             editing_content_height: 0.0,
             deferred: Vec::new(),
             first_frame: true,
@@ -653,9 +658,10 @@ impl RissApp {
         self.results.extend(extra);
         self.list_generation = self.list_generation.wrapping_add(1);
         self.compute_highlights(&query);
-        if self.selected_index >= self.results.len() {
+        if self.selected_index >= self.results.len() || query != self.selection_query {
             self.selected_index = 0;
         }
+        self.selection_query = query;
     }
 
     /// `Result.displayHighlighted`: which letters of each row's name the
@@ -736,6 +742,11 @@ impl RissApp {
         // cannot overwrite the list we are about to build.
         self.expected_search_generation = u64::MAX;
         self.highlights.clear();
+        if !self.selection_query.is_empty() {
+            // Back from a query: the no-query list starts at its first row.
+            self.selected_index = 0;
+            self.selection_query.clear();
+        }
         if self.show_hidden {
             // The hidden-apps list: activating a row restores it (KISS has no
             // such screen; pr-3 called it "Excluded").
@@ -1581,6 +1592,15 @@ impl RissApp {
             .iter()
             .map(|range| name[range.clone()].to_owned())
             .collect()
+    }
+
+    /// What hovering a row (or an arrow key) does to the selection.
+    pub(crate) fn select_for_test(&mut self, index: usize) {
+        self.selected_index = index;
+    }
+
+    pub(crate) fn selected_for_test(&self) -> usize {
+        self.selected_index
     }
 
     pub(crate) fn result_is_favorite_for_test(&self, index: usize) -> bool {

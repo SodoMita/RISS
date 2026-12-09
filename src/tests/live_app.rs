@@ -231,6 +231,30 @@ fn the_typed_letters_are_highlighted_on_the_painted_row() {
     assert!(app.highlights_for_test("Firefox").is_empty());
 }
 
+/// Enter after typing launches the best match: a row the pointer rested on
+/// under an earlier query (hover selects) must not stay selected.
+#[test]
+fn a_new_query_selects_its_best_match() {
+    let mut app = launcher(sample());
+    type_query(&mut app, "f");
+    app.select_for_test(1);
+    type_query(&mut app, "fi");
+    assert_eq!(
+        app.selected_for_test(),
+        0,
+        "a new query selects its best match"
+    );
+
+    app.select_for_test(1);
+    // The same query answered again (a reload, a setting change).
+    type_query(&mut app, "fi");
+    assert_eq!(
+        app.selected_for_test(),
+        1,
+        "a rebuild of the same query keeps the selection"
+    );
+}
+
 #[test]
 fn highlighting_follows_its_setting() {
     let mut app = launcher(sample());
