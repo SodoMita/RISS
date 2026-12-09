@@ -40,7 +40,7 @@ jobs:
         run: |
           cd shots
           montage_ok=0
-          for f in *.png; do
+          for f in *.png *.log; do
             python3 -c "import base64,json,sys; print(json.dumps({'encoding':'base64','content':base64.b64encode(open(sys.argv[1],'rb').read()).decode()}))" "$f" > /tmp/blob.json
             sha=$(gh api repos/${{ github.repository }}/git/blobs --input /tmp/blob.json --jq .sha)
             echo "$f $sha" >> /tmp/index.txt

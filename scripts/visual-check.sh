@@ -18,6 +18,7 @@ OUT="$3"
 mkdir -p "$OUT"
 
 FIX=/tmp/riss-visual
+exec > >(tee "$OUT/$LABEL-script.log") 2>&1
 APPS="$HOME/.local/share/applications"
 note() { echo "::notice::visual ($LABEL): $*"; }
 
@@ -84,10 +85,17 @@ sleep 0.4; shot 1-startup-0.4s
 sleep 1.1; shot 2-startup-1.5s
 sleep 4.5; shot 3-startup-6s
 
-WIN=$(xdotool search --pid "$APP" 2>/dev/null | tail -1)
-note "window id: ${WIN:-none}; geometry: $(xdotool getwindowgeometry "$WIN" 2>/dev/null | tr '\n' ' ')"
-[ -n "$WIN" ] && xdotool windowfocus --sync "$WIN" 2>/dev/null
+echo "all windows of pid: $(xdotool search --pid "$APP" | tr '\n' ' ')"
+WIN=$(xdotool search --onlyvisible --pid "$APP" | tail -1)
+[ -n "$WIN" ] || WIN=$(xdotool search --pid "$APP" | tail -1)
+note "window id: ${WIN:-none}; geometry: $(xdotool getwindowgeometry "$WIN" | tr '\n' ' ')"
+echo "focus before: $(xdotool getwindowfocus)"
+# Keys go to the focused window; Xvfb starts in PointerRoot mode, so both
+# put the pointer over the window and focus it explicitly.
+xdotool mousemove --sync 200 300
+timeout 5 xdotool windowfocus "$WIN"; echo "windowfocus exit $?"
 sleep 0.5
+echo "focus after: $(xdotool getwindowfocus)"
 xdotool type --delay 120 "e"
 sleep 1.5; shot 4-query-e
 
@@ -102,9 +110,9 @@ sleep 1
 # Focus away and back: a FocusOut/FocusIn pair, as when the user returns
 # from an installer.
 ROOT=$(xwininfo -root | awk '/Window id:/ {print $4}')
-xdotool windowfocus --sync "$ROOT" 2>/dev/null
+timeout 5 xdotool windowfocus "$ROOT"; echo "focus root exit $?; focus now $(xdotool getwindowfocus)"
 sleep 0.5
-[ -n "$WIN" ] && xdotool windowfocus --sync "$WIN" 2>/dev/null
+timeout 5 xdotool windowfocus "$WIN"; echo "focus back exit $?; focus now $(xdotool getwindowfocus)"
 sleep 3
 xdotool key --clearmodifiers ctrl+a BackSpace
 sleep 1; shot 5-after-change-home
