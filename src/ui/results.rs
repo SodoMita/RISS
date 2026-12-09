@@ -1052,7 +1052,7 @@ fn highlighted_name(
         color: if style.color { p.accent } else { p.text },
         italics: style.italic,
         underline: if style.underline {
-            Stroke::new(1.0, if style.color { p.accent } else { p.text })
+            Stroke::new(1.0_f32, if style.color { p.accent } else { p.text })
         } else {
             Stroke::NONE
         },
