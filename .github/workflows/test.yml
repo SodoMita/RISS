@@ -37,7 +37,13 @@ jobs:
       run: cargo fmt -- --check
 
     - name: Run clippy
-      run: cargo clippy --all-targets -- -D warnings
+      run: |
+        set +e
+        cargo clippy --all-targets --message-format=short -- -D warnings > clippy.txt 2>&1
+        status=$?
+        msg=$(grep -E "(error|warning)" clippy.txt | head -40 | sed ':a;N;$!ba;s/\n/%0A/g')
+        echo "::error title=TEMP clippy::$msg"
+        exit $status
 
     - name: Run tests
       run: cargo test --all-targets --verbose
