@@ -26,6 +26,7 @@ jobs:
           cp scripts/visual-check.sh /tmp/visual-check.sh
           git worktree add /tmp/base ${{ github.event.pull_request.base.sha }}
           (cd /tmp/base && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build) && cp target/debug/riss_launcher /tmp/riss-main
+          python3 scripts/visual-instrument.py && git diff --stat
           cargo build && cp target/debug/riss_launcher /tmp/riss-pr
       - name: Screenshots
         env:
