@@ -509,6 +509,20 @@ impl RissApp {
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
+                    } else if matches!(result.action, search::ResultAction::WebSearch { .. }) {
+                        // KISS's `SearchResult` shows a magnifier, not the
+                        // first letter of "Search".
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(11), p.surface);
+                        widgets::draw_icon(
+                            ui,
+                            Icon::Search,
+                            rect.center(),
+                            22.0,
+                            p.accent,
+                            p.surface,
+                        );
                     } else {
                         widgets::app_badge(ui, &result.entry, &shown_name, 40.0, &p);
                     }
