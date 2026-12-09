@@ -613,8 +613,7 @@ fn results_stack_from_the_bottom_like_kiss() {
     let lowest = rows.last().expect("rows painted").1;
     assert!(
         lowest > SCREEN.y * 0.6 && lowest < field.min.y,
-        "a three-row list must sit just above the search field, not at the top: lowest row at {lowest}, field at {:?}",
-        field
+        "a three-row list must sit just above the search field, not at the top: lowest row at {lowest}, field at {field:?}"
     );
 
     // Up walks away from the best match, Down back to it.
