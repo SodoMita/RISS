@@ -5,6 +5,7 @@ use super::{Palette, RissApp};
 use crate::android_app_entry::AppEntry;
 #[cfg(not(target_os = "android"))]
 use crate::app_entry::AppEntry;
+use crate::kiss::highlight::HighlightStyle;
 use crate::search::{self, MatchType, SearchResult};
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Vec2};
 #[cfg(not(target_os = "android"))]
@@ -213,17 +214,31 @@ impl RissApp {
             || self.editing_alias.is_some()
             || self.editing_icon.is_some();
         if editing {
+            // Rows with an open editor are taller than the pitch, so this
+            // list is measured (last frame) rather than computed.
+            let view_h = ui.available_height();
+            let pad = view_h - self.editing_content_height;
+            let mut measured = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt("kiss-results")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let row_height = self.result_row_pitch(ui);
+                    if pad > 0.0 {
+                        self.gesture_space(ui, pad);
+                    }
+                    let top = ui.cursor().top();
                     let results = self.results.clone();
-                    for (index, result) in results.iter().enumerate() {
+                    // Best match last: at the bottom, next to the search bar.
+                    for (index, result) in results.iter().enumerate().rev() {
                         self.show_result(ui, index, result, p, row_height);
                     }
-                    self.gesture_below_rows(ui);
+                    measured = ui.cursor().top() - top;
                 });
+            if (measured - self.editing_content_height).abs() > 0.5 {
+                self.editing_content_height = measured;
+                ui.ctx().request_repaint();
+            }
             self.drain_deferred();
             return;
         }
@@ -232,38 +247,78 @@ impl RissApp {
         // keeps icon decoding off this thread entirely (KISS's
         // `AsyncSetImage`); this stops the flick from *building* every row.
         // Together they are the scroll latency.
+        //
+        // The list is KISS's `stackFromBottom="true"`: `results` stays
+        // best-first (the searcher's order), and screen row `pos` paints
+        // `results[total - 1 - pos]`, so the best match sits right above the
+        // favorites bar and search field -- under the thumb that typed the
+        // query -- and worse matches grow upwards.
         let row_height = self.result_row_pitch(ui);
+        let spacing = ui.spacing().item_spacing.y;
         let total = self.results.len();
-        self.reveal_selection(ui, row_height);
+        let content_h = ((row_height + spacing) * total as f32 - spacing).max(0.0);
+        // A list shorter than the area is pushed down against the bar; the
+        // space above it is the empty area (swipe up for all apps, ...).
+        // `show_rows` content is exactly `content_h` tall, and the spacer
+        // is followed by one item gap.
+        let pad = ui.available_height() - content_h - spacing;
+        if pad > 0.5 {
+            self.gesture_space(ui, pad);
+        }
+        self.reveal_selection(ui, row_height, total);
         let generation = self.list_generation;
-        let results = std::mem::take(&mut self.results);
-        let output = egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("kiss-results")
             .auto_shrink([false, false])
             .scroll_source(egui::containers::scroll_area::ScrollSource {
                 scroll_bar: true,
                 drag: true,
                 mouse_wheel: false,
-            })
-            .show_rows(ui, row_height, total, |ui, range| {
-                for index in range {
-                    // Exactly the slot `show_rows` reserved. `allocate_ui`
-                    // advanced by whatever the row used instead, so rows
-                    // drifted off the positions the list computed.
-                    let (_, slot) = ui.allocate_space(Vec2::new(ui.available_width(), row_height));
-                    let mut row = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(slot)
-                            .id_salt(("result-row", index)),
-                    );
-                    self.show_result(&mut row, index, &results[index], p, row_height);
-                }
             });
+        if self.anchored_generation != generation {
+            // The scroll is anchored to the bottom, where the best match is.
+            // A different list -- a new query, all apps, hidden apps --
+            // opens at its bottom (`transcriptMode="alwaysScroll"`); the same
+            // list rebuilt (a star toggled, a package scan) keeps the
+            // distance from the bottom it had, so nothing jumps.
+            let list = (
+                self.query.trim().to_owned(),
+                self.show_all_apps,
+                self.show_hidden,
+            );
+            let gap = if list == self.anchored_list {
+                self.bottom_gap
+            } else {
+                self.fling_velocity = 0.0;
+                0.0
+            };
+            self.anchored_generation = generation;
+            self.anchored_list = list;
+            let bottom = (content_h - ui.available_height()).max(0.0);
+            area = area.vertical_scroll_offset((bottom - gap).max(0.0));
+        }
+        let results = std::mem::take(&mut self.results);
+        let output = area.show_rows(ui, row_height, total, |ui, range| {
+            for pos in range {
+                let index = total - 1 - pos;
+                // Exactly the slot `show_rows` reserved. `allocate_ui`
+                // advanced by whatever the row used instead, so rows
+                // drifted off the positions the list computed.
+                let (_, slot) = ui.allocate_space(Vec2::new(ui.available_width(), row_height));
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(slot)
+                        .id_salt(("result-row", index)),
+                );
+                self.show_result(&mut row, index, &results[index], p, row_height);
+            }
+        });
         if self.list_generation == generation {
             self.results = results;
         }
+        self.bottom_gap =
+            (output.content_size.y - output.inner_rect.height() - output.state.offset.y).max(0.0);
         self.drive_wheel_fling(ui, output.inner_rect);
-        self.gesture_band(ui, output.inner_rect, row_height, total);
         self.drain_deferred();
     }
 
@@ -299,7 +354,7 @@ impl RissApp {
         base.max((text + 12.0).ceil())
     }
 
-    fn reveal_selection(&mut self, ui: &mut egui::Ui, row_height: f32) {
+    fn reveal_selection(&mut self, ui: &mut egui::Ui, row_height: f32, total: usize) {
         if !self.scroll_selection {
             return;
         }
@@ -309,7 +364,8 @@ impl RissApp {
             return;
         };
         let pitch = row_height + ui.spacing().item_spacing.y;
-        let row_y = self.selected_index as f32 * pitch;
+        // Screen position of the selection in the bottom-stacked list.
+        let row_y = total.saturating_sub(1 + self.selected_index) as f32 * pitch;
         let view_h = ui.available_height().max(pitch);
         if row_y < state.offset.y {
             state.offset.y = (row_y - pitch).max(0.0);
@@ -344,37 +400,15 @@ impl RissApp {
         }
     }
 
-    fn gesture_below_rows(&mut self, ui: &mut egui::Ui) {
-        let empty_rect = ui.available_rect_before_wrap();
-        if empty_rect.is_positive() {
-            let response = ui.interact(
-                empty_rect,
-                egui::Id::new("empty-results-gestures"),
-                Sense::click_and_drag(),
-            );
-            self.handle_empty_area_gestures(&response, ui.ctx());
-        }
-    }
-
-    fn gesture_band(
-        &mut self,
-        ui: &mut egui::Ui,
-        list_rect: egui::Rect,
-        row_height: f32,
-        total: usize,
-    ) {
-        let spacing = ui.spacing().item_spacing.y;
-        let content_h = (row_height + spacing) * total as f32;
-        if list_rect.height() <= content_h + 8.0 {
-            return;
-        }
-        let mut band = list_rect;
-        band.min.y += content_h;
-        if !band.is_positive() {
+    /// The empty part of the result area -- above the rows, since they
+    /// stack from the bottom -- answers the same gestures as an empty list.
+    fn gesture_space(&mut self, ui: &mut egui::Ui, height: f32) {
+        let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), height));
+        if !rect.is_positive() {
             return;
         }
         let response = ui.interact(
-            band,
+            rect,
             egui::Id::new("empty-results-gestures"),
             Sense::click_and_drag(),
         );
@@ -479,12 +513,21 @@ impl RissApp {
                             } else {
                                 p.text
                             };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&shown_name).size(16.0).color(name_color),
-                            )
-                            .truncate(),
-                        );
+                        let ranges = self.highlight_ranges(index, &shown_name);
+                        if ranges.is_empty() || name_color != p.text {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&shown_name).size(16.0).color(name_color),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            let style = HighlightStyle::parse(
+                                self.settings.value("pref-result-highlighting"),
+                            );
+                            let job = highlighted_name(&shown_name, ranges, style, &p);
+                            ui.add(egui::Label::new(job).truncate());
+                        }
                         if self.settings.enabled("subicon-visible")
                             && !result.entry.comment.is_empty()
                         {
@@ -986,6 +1029,51 @@ impl RissApp {
                 })
             });
     }
+}
+
+/// `Result.displayHighlighted`'s `SpannableString`: the name with every
+/// matched sequence styled by `createSpan`.
+///
+/// `bold` has no effect: RISS loads one regular face and egui has no
+/// synthetic bold, so the span would be a lie. The other three styles map
+/// one to one (`ForegroundColorSpan(primaryColor)` is the accent colour).
+fn highlighted_name(
+    name: &str,
+    ranges: &[std::ops::Range<usize>],
+    style: HighlightStyle,
+    p: &Palette,
+) -> egui::text::LayoutJob {
+    let plain = egui::TextFormat {
+        font_id: FontId::proportional(16.0),
+        color: p.text,
+        ..Default::default()
+    };
+    let matched = egui::TextFormat {
+        color: if style.color { p.accent } else { p.text },
+        italics: style.italic,
+        underline: if style.underline {
+            Stroke::new(1.0, if style.color { p.accent } else { p.text })
+        } else {
+            Stroke::NONE
+        },
+        ..plain.clone()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut at = 0;
+    for range in ranges {
+        if range.start < at {
+            continue;
+        }
+        if range.start > at {
+            job.append(&name[at..range.start], 0.0, plain.clone());
+        }
+        job.append(&name[range.clone()], 0.0, matched.clone());
+        at = range.end;
+    }
+    if at < name.len() {
+        job.append(&name[at..], 0.0, plain);
+    }
+    job
 }
 
 /// Kebab menus (issue #65) rely on `Popup::menu` toggling open when its

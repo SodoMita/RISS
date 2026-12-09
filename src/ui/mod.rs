@@ -251,6 +251,23 @@ pub struct RissApp {
     /// Bumped when `results` is rebuilt, so a paint that took the vec can
     /// tell a nested reload already installed a fresh one.
     list_generation: u64,
+    /// Matched-letter byte ranges of each result's name, parallel to
+    /// `results`. See [`Self::compute_highlights`]. Kept while a new search
+    /// is in flight (the rows on screen are still the ones they belong to);
+    /// emptied when a no-query list replaces the rows.
+    highlights: Vec<Vec<std::ops::Range<usize>>>,
+    /// The `list_generation` the result list's scroll was last placed for.
+    /// See `show_results`: a different list opens at its bottom, next to the
+    /// search bar, where the best match is (KISS's
+    /// `transcriptMode="alwaysScroll"`); a rebuilt list keeps its place.
+    anchored_generation: u64,
+    /// Which list that was: query, all-apps, hidden-apps.
+    anchored_list: (String, bool, bool),
+    /// How far above its bottom the result list was scrolled last frame.
+    bottom_gap: f32,
+    /// Height the non-virtual (editing) list's rows took last frame, to
+    /// stack them against the bottom without a virtual list's arithmetic.
+    editing_content_height: f32,
     deferred: Vec<Deferred>,
     first_frame: bool,
     surrender_search_focus: bool,
@@ -339,6 +356,11 @@ impl RissApp {
             fling_velocity: 0.0,
             scroll_selection: false,
             list_generation: 0,
+            highlights: Vec::new(),
+            anchored_generation: u64::MAX,
+            anchored_list: (String::new(), false, false),
+            bottom_gap: 0.0,
+            editing_content_height: 0.0,
             deferred: Vec::new(),
             first_frame: true,
             surrender_search_focus: false,
@@ -630,8 +652,67 @@ impl RissApp {
         let extra = self.provider_results(&query, app_matches);
         self.results.extend(extra);
         self.list_generation = self.list_generation.wrapping_add(1);
+        self.compute_highlights(&query);
         if self.selected_index >= self.results.len() {
             self.selected_index = 0;
+        }
+    }
+
+    /// `Result.displayHighlighted`: which letters of each row's name the
+    /// query matched, so the row can paint them in the accent colour.
+    ///
+    /// Done once per search answer, for the rows that will be shown, as
+    /// KISS does at bind time -- never in the search loop, never per frame.
+    /// The name matched is the one painted -- an alias when the user set
+    /// one -- so the ranges always index the string on screen. The web
+    /// search row highlights the query it will search for, as KISS's
+    /// "Search Google for “query”" does.
+    fn compute_highlights(&mut self, query: &str) {
+        let style = crate::kiss::highlight::HighlightStyle::parse(
+            self.settings.value("pref-result-highlighting"),
+        );
+        let mut ranges = Vec::new();
+        if !style.is_none() {
+            let mut highlighter = crate::kiss::highlight::Highlighter::new(query);
+            ranges.reserve(self.results.len());
+            for result in &self.results {
+                let row = match &result.action {
+                    ResultAction::Launch => {
+                        let shown = self.display_name(&result.entry);
+                        highlighter.ranges(&crate::kiss::normalizer::normalize_with_result(
+                            &shown, false,
+                        ))
+                    }
+                    ResultAction::WebSearch { query, .. } if !query.is_empty() => result
+                        .entry
+                        .name
+                        .find(query.as_str())
+                        .map(|at| std::iter::once(at..at + query.len()).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                ranges.push(row);
+            }
+        }
+        self.highlights = ranges;
+    }
+
+    /// The highlight ranges of row `index`, if they fit the name about to be
+    /// painted (an alias edited since the search simply loses them).
+    fn highlight_ranges(&self, index: usize, shown_name: &str) -> &[std::ops::Range<usize>] {
+        // No length check against `results`: the virtual list paints with
+        // the vec taken out. Every rebuild either recomputes or clears this.
+        match self.highlights.get(index) {
+            Some(ranges)
+                if ranges.iter().all(|r| {
+                    r.end <= shown_name.len()
+                        && shown_name.is_char_boundary(r.start)
+                        && shown_name.is_char_boundary(r.end)
+                }) =>
+            {
+                ranges
+            }
+            _ => &[],
         }
     }
 
@@ -654,6 +735,7 @@ impl RissApp {
         // Leaving query mode supersedes anything in flight, so a late answer
         // cannot overwrite the list we are about to build.
         self.expected_search_generation = u64::MAX;
+        self.highlights.clear();
         if self.show_hidden {
             // The hidden-apps list: activating a row restores it (KISS has no
             // such screen; pr-3 called it "Excluded").
@@ -684,7 +766,13 @@ impl RissApp {
                     action: ResultAction::Launch,
                 })
                 .collect();
+            // The list is painted bottom-up, so A-first here puts A at the
+            // bottom, next to the search bar -- KISS's default
+            // (`ReversedNameComparator`, "listview starts at the bottom").
             self.results.sort_by_key(|r| r.entry.name.to_lowercase());
+            if self.settings.enabled("apps-a-on-top") {
+                self.results.reverse();
+            }
         } else if self.settings.enabled("history-hide") {
             self.results.clear();
         } else {
@@ -1476,6 +1564,22 @@ impl RissApp {
             .iter()
             .filter(|r| r.action == ResultAction::Launch && !r.entry.is_virtual())
             .map(|r| r.entry.name.clone())
+            .collect()
+    }
+
+    /// The highlighted pieces of the first row whose painted name is
+    /// `name`, exactly as `show_result` would cut them.
+    pub(crate) fn highlights_for_test(&self, name: &str) -> Vec<String> {
+        let Some(index) = self
+            .results
+            .iter()
+            .position(|r| self.display_name(&r.entry) == name)
+        else {
+            return Vec::new();
+        };
+        self.highlight_ranges(index, name)
+            .iter()
+            .map(|range| name[range.clone()].to_owned())
             .collect()
     }
 

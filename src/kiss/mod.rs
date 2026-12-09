@@ -24,6 +24,7 @@
 //! | `dataprovider/AppProvider.requestResults`, `searcher/QuerySearcher.java`, `searcher/Searcher.onPostExecute` | [`searcher`] |
 //! | `searcher/Searcher.SEARCH_THREAD`, `AsyncTask` cancellation | [`worker`] |
 //! | `db/HistoryMode.java`, `QuerySearcher.getMaxResultCount`, `res/xml/preferences.xml` | [`prefs`] |
+//! | `result/Result.displayHighlighted`, `getMatchedSequences`, `createSpan` | [`highlight`] |
 //!
 //! # Not ported, and why
 //!
@@ -32,12 +33,10 @@
 //!   production path.
 //! * `ContactsProvider`, `ShortcutsProvider`, `SearchProvider`, ... -- this is
 //!   the *application* search path. RISS's own provider rows are untouched.
-//! * `MatchInfo.matchedIndices` is computed but unused: RISS does not
-//!   highlight matched characters yet. The position map exists for when it
-//!   does.
 
 pub mod comparator;
 pub mod fuzzy;
+pub mod highlight;
 pub mod index;
 pub mod normalizer;
 pub mod prefs;

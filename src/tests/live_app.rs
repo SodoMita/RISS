@@ -202,6 +202,49 @@ fn a_reload_while_typing_cannot_strand_the_list() {
     }
 }
 
+/// KISS `Result.displayHighlighted`: the letters the query matched are
+/// what the row paints in the accent colour, cut on the name the user sees
+/// (accents and dashes included), and an app that does not match has none.
+#[test]
+fn the_typed_letters_are_highlighted_on_the_painted_row() {
+    let mut app = launcher(sample());
+    type_query(&mut app, "cafe");
+    assert_eq!(app.highlights_for_test("Café Noir"), ["Café"]);
+
+    type_query(&mut app, "visualst");
+    assert_eq!(app.highlights_for_test("Visual-Studio"), ["Visual-St"]);
+
+    type_query(&mut app, "fi");
+    assert_eq!(app.highlights_for_test("Files"), ["Fi"]);
+    assert_eq!(app.highlights_for_test("Firefox"), ["Fi"]);
+
+    type_query(&mut app, "при");
+    assert_eq!(app.highlights_for_test("Привет Мир"), ["При"]);
+
+    // A renamed app highlights the name it is shown (and found) under.
+    app.save_alias_for_test("vbox", "Panda Box");
+    type_query(&mut app, "panda");
+    assert_eq!(app.highlights_for_test("Panda Box"), ["Panda"]);
+
+    // Back to the no-query list: nothing is highlighted.
+    type_query(&mut app, "");
+    assert!(app.highlights_for_test("Firefox").is_empty());
+}
+
+#[test]
+fn highlighting_follows_its_setting() {
+    let mut app = launcher(sample());
+    app.set_setting_for_test("pref-result-highlighting", "");
+    type_query(&mut app, "fire");
+    assert!(
+        app.highlights_for_test("Firefox").is_empty(),
+        "an empty style set means no highlighting, as upstream"
+    );
+    app.set_setting_for_test("pref-result-highlighting", "underline,italic");
+    type_query(&mut app, "fire");
+    assert_eq!(app.highlights_for_test("Firefox"), ["Fire"]);
+}
+
 #[test]
 fn favouriting_an_app_is_visible_on_the_painted_row() {
     // Regression guard for a bug introduced by this very change: the painted

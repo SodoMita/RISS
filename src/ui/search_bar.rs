@@ -35,14 +35,16 @@ impl RissApp {
             }
             self.update_results();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+        // The list stacks from the bottom (best match lowest), so Up walks
+        // towards worse matches and Down back towards the best one.
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
             let next = self.selected_index.saturating_sub(1);
             if next != self.selected_index {
                 self.selected_index = next;
                 self.scroll_selection = true;
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !self.results.is_empty() {
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.results.is_empty() {
             let next = (self.selected_index + 1).min(self.results.len() - 1);
             if next != self.selected_index {
                 self.selected_index = next;

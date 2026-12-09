@@ -27,9 +27,9 @@
 
 use super::normalizer::{java_is_whitespace, java_to_lowercase, java_to_uppercase};
 
-/// `MatchInfo`, minus the optional `matchedIndices` list (RISS does not
-/// highlight matched characters today; the indices are still produced in
-/// [`FuzzyScratch::matched_indices`] for when it does).
+/// `MatchInfo`, minus the optional `matchedIndices` list: the indices are
+/// produced in [`FuzzyScratch::matched_indices`] instead, and only the
+/// highlighter ([`super::highlight`]) reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MatchInfo {
     /// Higher is better. Only comparable between candidates scored with the

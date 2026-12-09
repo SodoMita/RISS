@@ -249,14 +249,20 @@ impl Rig {
     }
 }
 
-/// Vertical centre of the first result row, found by tapping down the
-/// left edge (the app badge) with a mouse until taps launch.
+/// Vertical centre of the lowest result row, found by tapping up the left
+/// edge (the app badge) with a mouse, from the bottom of the screen, until
+/// taps launch and then stop launching. Rows stack from the bottom, like
+/// KISS's list, so the best match is the lowest row.
 fn first_row_center(rig: &mut Rig) -> f32 {
-    let band: Vec<f32> = (0..240)
-        .step_by(2)
-        .map(|y| y as f32 + 0.5)
-        .filter(|&y| rig.tap_and_classify(Input::Mouse, Pos2::new(40.0, y)) == Hit::Launch)
-        .collect();
+    let mut band: Vec<f32> = Vec::new();
+    for y in (0..SCREEN.y as i32).rev().step_by(2) {
+        let y = y as f32 + 0.5;
+        if rig.tap_and_classify(Input::Mouse, Pos2::new(40.0, y)) == Hit::Launch {
+            band.push(y);
+        } else if !band.is_empty() {
+            break;
+        }
+    }
     assert!(!band.is_empty(), "no tap on the badge launched the app");
     (band[0] + band[band.len() - 1]) / 2.0
 }
@@ -554,4 +560,128 @@ fn result_rows_reach_the_bottom_of_the_list() {
             list_end - lowest
         );
     }
+}
+
+/// Screen-space vertical centre of every painted row title, by text.
+fn row_title_centres(rig: &Rig, prefix: &str) -> Vec<(String, f32)> {
+    rig.shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => Some((
+                text.galley.text().to_owned(),
+                text.visual_bounding_rect().center().y,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// KISS's `stackFromBottom`: the best match is the lowest row, right above
+/// the favorites bar and search field, and a short list hugs the bottom of
+/// the result area instead of hanging from the top of the screen. The arrow
+/// keys move the highlight in the direction they point.
+#[test]
+fn results_stack_from_the_bottom_like_kiss() {
+    let mut rig = Rig::new(1.0);
+    let apps: Vec<AppEntry> = forty_apps("", &[]).into_iter().take(3).collect();
+    rig.app.install_apps_for_test(apps);
+    rig.app.show_all_apps = true;
+    rig.app.update_results();
+    rig.step(Vec::new());
+    rig.step(Vec::new());
+
+    let order: Vec<String> = rig
+        .app
+        .results
+        .iter()
+        .map(|r| r.entry.name.clone())
+        .filter(|name| name.starts_with("App "))
+        .collect();
+    assert_eq!(order.len(), 3, "the fixture is the whole list");
+    let mut rows = row_title_centres(&rig, "App ");
+    rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let top_to_bottom: Vec<String> = rows.iter().map(|(name, _)| name.clone()).collect();
+    let mut expected = order.clone();
+    expected.reverse();
+    assert_eq!(top_to_bottom, expected, "results[0] must be painted lowest");
+
+    let field = rig
+        .ctx
+        .read_response(egui::Id::new("riss-search"))
+        .expect("search field")
+        .rect;
+    let lowest = rows.last().expect("rows painted").1;
+    assert!(
+        lowest > SCREEN.y * 0.6 && lowest < field.min.y,
+        "a three-row list must sit just above the search field, not at the top: lowest row at {lowest}, field at {:?}",
+        field
+    );
+
+    // Up walks away from the best match, Down back to it.
+    rig.app.selected_index = 0;
+    rig.step(vec![Event::Key {
+        key: egui::Key::ArrowUp,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(rig.app.selected_index, 1, "ArrowUp selects the row above");
+    rig.step(vec![Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(rig.app.selected_index, 0, "ArrowDown selects the row below");
+}
+
+/// A long list opens scrolled to its bottom, where the best match is, and
+/// a rebuild of the same list (a star toggled, a rescan) keeps its place.
+#[test]
+fn a_long_list_opens_at_its_bottom_and_keeps_its_place() {
+    let mut rig = Rig::new(1.0);
+    rig.app.install_apps_for_test(forty_apps("", &[]));
+    rig.app.show_all_apps = true;
+    rig.app.update_results();
+    rig.step(Vec::new());
+    rig.step(Vec::new());
+
+    let best = rig.app.results[0].entry.name.clone();
+    let painted = row_title_centres(&rig, "App ");
+    let lowest = painted
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("rows painted");
+    assert_eq!(
+        lowest.0, best,
+        "the list must open showing its best match at the bottom"
+    );
+
+    let top = |rows: &[(String, f32)]| {
+        rows.iter()
+            .filter(|(_, y)| *y > 0.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, _)| name.clone())
+    };
+    let opened = top(&painted);
+
+    // Scroll up with a finger, let the fling settle, then rebuild the list.
+    rig.finger_drag(Pos2::new(200.0, 200.0), Pos2::new(200.0, 330.0));
+    for _ in 0..600 {
+        rig.step(Vec::new());
+    }
+    assert_ne!(
+        top(&row_title_centres(&rig, "App ")),
+        opened,
+        "precondition: the drag scrolled the list"
+    );
+    rig.step(Vec::new());
+    let before = row_title_centres(&rig, "App ");
+    rig.app.update_results();
+    rig.step(Vec::new());
+    rig.step(Vec::new());
+    let after = row_title_centres(&rig, "App ");
+    assert_eq!(top(&before), top(&after), "a rebuilt list must not jump");
 }
