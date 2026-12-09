@@ -96,8 +96,14 @@ xdotool mousemove --sync 200 300
 timeout 5 xdotool windowfocus "$WIN"; echo "windowfocus exit $?"
 sleep 0.5
 echo "focus after: $(xdotool getwindowfocus)"
+xev -id "$WIN" -event keyboard -event focus -event mouse > "$OUT/$LABEL-xev.log" 2>&1 &
+XEV=$!
+sleep 0.5
 xdotool type --delay 120 "e"
 sleep 1.5; shot 4-query-e
+# Does a click land? The star of the second row toggles a favorite.
+xdotool mousemove --sync 334 103 click 1
+sleep 1; shot 4b-click-star
 
 # ---- package change while running --------------------------------------
 # Delta is updated: same icon path, new picture, desktop file rewritten in
@@ -121,6 +127,11 @@ sleep 1.5; shot 6-after-change-query-zulu
 xdotool key --clearmodifiers ctrl+a BackSpace
 xdotool type --delay 120 "delta"
 sleep 1.5; shot 7-after-change-query-delta
+# Force a repaint: if this frame differs from the last one, state changed
+# but the window did not repaint by itself.
+xdotool windowsize --sync "$WIN" 420 560; sleep 1.5; shot 8-after-resize
+kill "$XEV" 2>/dev/null
+grep -cE "KeyPress|FocusIn|FocusOut|ButtonPress" "$OUT/$LABEL-xev.log" | sed 's/^/xev events: /'
 
 kill "$APP" 2>/dev/null; sleep 1; kill -9 "$APP" 2>/dev/null
 kill "$XVFB" 2>/dev/null
