@@ -99,13 +99,21 @@ echo "focus after: $(xdotool getwindowfocus)"
 xev -id "$WIN" -event keyboard -event focus -event mouse > "$OUT/$LABEL-xev.log" 2>&1 &
 XEV=$!
 sleep 0.5
+# egui's search field takes keys once it has keyboard focus: click it.
+xdotool mousemove --sync 150 500 click 1
+sleep 0.5
 xdotool type --delay 120 "e"
 sleep 1.5; shot 4-query-e
+xdotool key --clearmodifiers ctrl+a BackSpace
+sleep 0.5
 # Does a click land? The star of the second row toggles a favorite.
 xdotool mousemove --sync 334 103 click 1
 sleep 1; shot 4b-click-star
 
 # ---- package change while running --------------------------------------
+sudo strace -f -tt -e trace=openat,getdents64 -p "$APP" -o "$OUT/$LABEL-strace.log" &
+STRACE=$!
+sleep 1
 # Delta is updated: same icon path, new picture, desktop file rewritten in
 # place (directory mtime unchanged). Zulu is newly installed.
 make_icon delta "#d20f39" "D"
@@ -120,6 +128,12 @@ timeout 5 xdotool windowfocus "$ROOT"; echo "focus root exit $?; focus now $(xdo
 sleep 0.5
 timeout 5 xdotool windowfocus "$WIN"; echo "focus back exit $?; focus now $(xdotool getwindowfocus)"
 sleep 3
+sudo kill "$STRACE" 2>/dev/null
+sleep 0.5
+sudo chmod a+r "$OUT/$LABEL-strace.log"
+echo "strace: lines $(wc -l < "$OUT/$LABEL-strace.log"), applications dirs opened $(grep -c 'share/applications' "$OUT/$LABEL-strace.log"), delta.png opened $(grep -c 'delta.png' "$OUT/$LABEL-strace.log")"
+grep -E "share/applications\"|delta.png" "$OUT/$LABEL-strace.log" | head -8
+xdotool mousemove --sync 150 500 click 1
 xdotool key --clearmodifiers ctrl+a BackSpace
 sleep 1; shot 5-after-change-home
 xdotool type --delay 120 "zulu"
