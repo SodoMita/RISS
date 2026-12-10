@@ -24,6 +24,23 @@ pub fn builtin_web_providers() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// The name to show for a provider: a built-in provider's own spelling
+/// ("duckduckgo" is stored, "DuckDuckGo" is shown), a custom provider's name
+/// as the user typed it, or the stored value itself.
+pub fn provider_display_name(name: &str, custom: &str) -> String {
+    for item in custom.split(',') {
+        if let Some((custom_name, _)) = item.trim().split_once('|') {
+            if custom_name.trim().eq_ignore_ascii_case(name) {
+                return custom_name.trim().to_string();
+            }
+        }
+    }
+    builtin_web_providers()
+        .into_iter()
+        .find(|(built_in, _)| built_in.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_string(), |(built_in, _)| built_in.to_string())
+}
+
 /// Resolve the URL template for a provider, taking user-defined providers
 /// into account.
 ///
@@ -109,6 +126,32 @@ fn is_executable_file(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Start `command` and let it go.
+///
+/// The launcher outlives what it starts, and `Child` does not wait on drop,
+/// so every launched app that later quit used to linger as a zombie for as
+/// long as RISS ran. A small thread now waits for each child (reaping it the
+/// moment it exits). stdin is closed, and the child gets its own process
+/// group, so Ctrl+C in the terminal RISS was started from does not take
+/// every launched app down with it.
+#[cfg(not(target_os = "android"))]
+pub fn spawn_reaped(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    // Waiting needs next to no stack. If the thread cannot be created the
+    // child is still running; it is only left unreaped.
+    let _ = std::thread::Builder::new()
+        .name("riss-reaper".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 /// Is `program` available on `PATH`?
 #[cfg(not(target_os = "android"))]
 pub fn command_exists(program: &str) -> bool {
@@ -145,13 +188,13 @@ pub fn run_in_terminal(argv: &[String]) -> Result<(), String> {
         let Some((program, args)) = full.split_first() else {
             continue;
         };
-        if std::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
+        if spawn_reaped(
+            std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .is_ok()
         {
             return Ok(());
         }
@@ -172,11 +215,7 @@ pub fn run_command(command: &str) -> Result<(), String> {
 
     #[cfg(not(target_os = "android"))]
     {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .spawn()
-            .map(|_| ())
+        spawn_reaped(std::process::Command::new("sh").arg("-c").arg(command))
             .map_err(|e| format!("Could not run {}: {}", command, e))
     }
 }
@@ -294,6 +333,22 @@ pub fn looks_like_math(query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_are_shown_with_their_own_spelling() {
+        assert_eq!(provider_display_name("duckduckgo", ""), "DuckDuckGo");
+        assert_eq!(
+            provider_display_name("stack overflow", ""),
+            "Stack Overflow"
+        );
+        assert_eq!(
+            provider_display_name("kagi", "Kagi|https://kagi.com/search?q={}"),
+            "Kagi"
+        );
+        assert_eq!(provider_display_name("unknown", ""), "unknown");
+        // The shown name still finds the template when the row is activated.
+        assert!(provider_template(&provider_display_name("google", ""), "").is_some());
+    }
 
     #[test]
     fn builds_provider_urls() {

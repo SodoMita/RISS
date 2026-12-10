@@ -159,6 +159,21 @@ pub fn discover_apps() -> Vec<AppEntry> {
     }
 }
 
+/// Fingerprint of the installed package set; see the Linux twin in
+/// `app_entry.rs`. `None` (API 21-25, or off-device) means "unknown", and the
+/// loader rescans.
+pub fn package_state_token() -> Option<u64> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::package_change_sequence()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 pub fn builtin_entries() -> Vec<AppEntry> {
     Vec::new()
 }

@@ -272,7 +272,16 @@ Named, not papered over.
    unreachable from the UI, pinned by a test.
 7. **The empty-query lists** (`show_all_apps`, history ordering) are RISS's
    own and were not touched. Upstream's equivalents are `ApplicationsSearcher`
-   and `HistorySearcher`; porting those is a separate scope.
+   and `HistorySearcher`; porting those is a separate scope. Only their
+   *direction* follows upstream: every list is painted from the bottom
+   (`main.xml`'s `stackFromBottom`), all apps with A lowest unless
+   `apps-a-on-top` is on, as `ApplicationsSearcher.getPojoProcessor` does.
+
+Closed since: **matched letters are highlighted** (`kiss::highlight`, a port
+of `Result.displayHighlighted` / `getMatchedSequences`, styled by
+`pref-result-highlighting`, default `color`; `bold` is accepted but has no
+face to render with), and **the list stacks from the bottom**, best match
+next to the search bar, opening scrolled to its bottom.
 8. `apply_loaded_apps` rebuilds the index on the UI thread (pure CPU over the
    loaded list, no I/O). The blocking discovery is on the loader thread. On a
    very large drawer this is a one-off cost per reload, not per keystroke.

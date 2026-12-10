@@ -25,8 +25,7 @@ impl RissApp {
                         )
                         .clicked()
                     {
-                        self.screen = Screen::Launcher;
-                        self.reload_apps();
+                        self.leave_settings();
                     }
                     ui.heading("Settings");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -269,7 +268,7 @@ impl RissApp {
                                     }
                                 });
                             if changed {
-                                self.save_settings();
+                                self.mark_settings_dirty();
                                 self.invalidate_search_cache();
                             }
                             ui.add_space(3.0);
@@ -279,13 +278,24 @@ impl RissApp {
             });
     }
 
+    /// Back to the launcher, from the ‹ button or the Back / Escape key
+    /// alike. The key used to skip the re-derive, so an exclusion or tag
+    /// edited in Settings did not apply after Android's Back.
+    pub(super) fn leave_settings(&mut self) {
+        self.screen = Screen::Launcher;
+        self.flush_settings();
+        // No setting changes the discovered package set, so leaving Settings
+        // re-derives instead of rescanning.
+        self.rederive_apps();
+    }
+
     fn run_setting_action(&mut self, key: &str) {
         match key {
             "reset-history" => {
                 // Favorites and tags are deliberately preserved.
                 self.history.clear_history();
                 self.save_history();
-                self.reapply_usage();
+                self.rederive_apps();
                 self.set_status("History cleared (favorites kept)");
             }
             "manage-favorites" => self.open_favorites_manager(Screen::Settings),
@@ -295,7 +305,7 @@ impl RissApp {
                     .values
                     .insert("edit-excluded-apps".into(), String::new());
                 self.save_settings();
-                self.reload_apps();
+                self.rederive_apps();
             }
             "reset-excluded-from-history-apps" => {
                 self.settings
@@ -312,7 +322,8 @@ impl RissApp {
             }
             "reset-all" => {
                 let save_failed = self.settings.reset().err();
-                self.reload_apps();
+                self.clear_max_result_count_cache();
+                self.rederive_apps();
                 match save_failed {
                     Some(err) => self.set_status(format!("Settings reset but not saved: {err}")),
                     None => self.set_status("Settings reset"),
@@ -329,7 +340,9 @@ impl RissApp {
                     self.history = history;
                     self.save_settings();
                     self.save_history();
-                    self.reload_apps();
+                    self.clear_max_result_count_cache();
+                    self.icons.clear();
+                    self.rederive_apps();
                     self.set_status("Backup imported");
                 }
                 Err(error) => self.set_status(error),

@@ -15,11 +15,12 @@
 //! be A, listview starts at the bottom)"*), so the item the user sees first is
 //! the **last** one in that list.
 //!
-//! RISS paints its result list top-down, so the equivalent display order is
-//! `RelevanceComparator` **descending**: relevance high to low, and for equal
-//! relevance the reversed-name tie-break inverts too, leaving normalized name
-//! *ascending*. That is why `Files` beats `Firefox` on the query `fi` when
-//! both score the same.
+//! RISS keeps its result vec best-first -- `RelevanceComparator`
+//! **descending**: relevance high to low, and for equal relevance the
+//! reversed-name tie-break inverts too, leaving normalized name *ascending*.
+//! That is why `Files` beats `Firefox` on the query `fi` when both score the
+//! same. The list view (`ui/results.rs`) paints that vec bottom-up, so on
+//! screen the order is KISS's: best match lowest, next to the search bar.
 
 use super::normalizer::Normalized;
 use std::cmp::Ordering;

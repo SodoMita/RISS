@@ -60,6 +60,14 @@ pub fn merge_defaults(data: &mut SettingsData) {
     for (key, value) in default_values() {
         data.values.entry(key).or_insert(value);
     }
+    // RISS once shipped "name,alias" as this key's default; it named no
+    // highlighting style, so it was never a user's choice. Upstream's
+    // default replaces it.
+    if let Some(value) = data.values.get_mut("pref-result-highlighting") {
+        if value.trim() == "name,alias" {
+            *value = "color".to_owned();
+        }
+    }
 }
 
 fn default_bools() -> HashMap<String, bool> {
@@ -72,6 +80,9 @@ fn default_bools() -> HashMap<String, bool> {
         ("exclude-favorites-history", true),
         ("enable-favorites-bar", true),
         ("large-favorites-bar", false),
+        // KISS `ApplicationsSearcher`: the all-apps list puts A at the
+        // bottom (the list stacks from there) unless this is on.
+        ("apps-a-on-top", false),
         ("transparent-favorites", true),
         ("transparent-search", false),
         ("black-notification-icons", false),
@@ -143,7 +154,8 @@ fn default_values() -> HashMap<String, String> {
         ("theme-wallpaper", "default"),
         ("theme-bar-color", "default"),
         ("results-size", "default"),
-        ("pref-result-highlighting", "name,alias"),
+        // KISS `resultHighlightingDefault`: the styles put on matched letters.
+        ("pref-result-highlighting", "color"),
         ("primary-color", "#89B4FA"),
         ("notification-bar-color", "#1E1E2E"),
         ("icons-pack", "system"),
@@ -349,10 +361,17 @@ pub fn specs() -> Vec<SettingSpec> {
         s!("Appearance", "results-size", "Result size", Choice(SIZE)),
         s!(
             "Appearance",
-            "pref-result-highlighting",
-            "Result highlighting",
-            Text
+            "apps-a-on-top",
+            "Show A on top in the apps list",
+            Toggle
         ),
+        SettingSpec {
+            section: "Appearance",
+            key: "pref-result-highlighting",
+            title: "Result highlighting",
+            summary: "color, underline, bold, italic (comma-separated; empty for none)",
+            kind: Text,
+        },
         s!("Appearance", "primary-color", "Primary color (hex)", Text),
         s!(
             "Appearance",
@@ -791,6 +810,24 @@ mod tests {
         assert_eq!(data.bools.get("freeze-history"), Some(&false));
         assert_eq!(data.values.get("theme"), Some(&"light".to_owned()));
         assert_eq!(data.values.get("history-mode"), Some(&"recency".to_owned()));
+    }
+
+    #[test]
+    fn the_old_highlighting_default_is_migrated() {
+        let mut data = SettingsData::default();
+        data.values.insert(
+            "pref-result-highlighting".to_owned(),
+            "name,alias".to_owned(),
+        );
+        merge_defaults(&mut data);
+        assert_eq!(data.value("pref-result-highlighting"), "color");
+
+        data.values.insert(
+            "pref-result-highlighting".to_owned(),
+            "underline".to_owned(),
+        );
+        merge_defaults(&mut data);
+        assert_eq!(data.value("pref-result-highlighting"), "underline");
     }
 
     #[test]
