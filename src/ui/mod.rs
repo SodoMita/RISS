@@ -10,7 +10,6 @@ use crate::kiss::worker::{AppLoader, SearchWorker};
 use crate::search::{self, MatchType, ResultAction, ResultView, SearchEngine, SearchResult};
 use crate::settings::SettingsData;
 use eframe::egui::{self, RichText};
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -149,6 +148,61 @@ enum Screen {
     Favorites,
 }
 
+/// An `f64` sort key ordered by `total_cmp` (history scores are finite).
+struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// One of the comma-separated exclusion settings (`edit-excluded-apps`,
+/// `edit-excluded-from-history-apps`), parsed once and matched the same way
+/// everywhere: an item names an app by its exec command or by its name,
+/// ignoring ASCII case. The history view used to compare the exec only, so
+/// an app excluded by name stopped being recorded but stayed in the list.
+#[derive(Debug, Default)]
+struct ExclusionList(Vec<String>);
+
+impl ExclusionList {
+    fn from_setting(settings: &SettingsData, key: &str) -> Self {
+        Self(
+            settings
+                .value(key)
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn contains(&self, entry: &AppEntry) -> bool {
+        self.0.iter().any(|item| {
+            entry.exec.eq_ignore_ascii_case(item) || entry.name.eq_ignore_ascii_case(item)
+        })
+    }
+}
+
 pub struct RissApp {
     query: String,
     /// The provider loader's last answer, exactly as discovered: no alias,
@@ -273,6 +327,9 @@ pub struct RissApp {
     /// stack them against the bottom without a virtual list's arithmetic.
     editing_content_height: f32,
     deferred: Vec<Deferred>,
+    /// When a settings-screen edit last changed `settings` without writing
+    /// it. See [`Self::mark_settings_dirty`].
+    settings_dirty_at: Option<Instant>,
     first_frame: bool,
     surrender_search_focus: bool,
 }
@@ -367,6 +424,7 @@ impl RissApp {
             selection_query: String::new(),
             editing_content_height: 0.0,
             deferred: Vec::new(),
+            settings_dirty_at: None,
             first_frame: true,
             surrender_search_focus: false,
         };
@@ -508,19 +566,8 @@ impl RissApp {
         // Excluded apps disappear from the normal lists; the "Search excluded
         // apps" preference decides whether typed queries can still find them,
         // which is `AppProvider.requestResults`' `enable-excluded-apps` test.
-        let excluded: Vec<String> = self
-            .settings
-            .value("edit-excluded-apps")
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        let is_excluded = |a: &AppEntry| {
-            excluded
-                .iter()
-                .any(|x| a.exec.eq_ignore_ascii_case(x) || a.name.eq_ignore_ascii_case(x))
-        };
+        let excluded = ExclusionList::from_setting(&self.settings, "edit-excluded-apps");
+        let is_excluded = |a: &AppEntry| excluded.contains(a);
         self.apps = self
             .all_apps
             .iter()
@@ -689,11 +736,17 @@ impl RissApp {
                             &shown, false,
                         ))
                     }
-                    // The quoted query ends the name ("Search X for “q”").
-                    ResultAction::WebSearch { query, .. } if !query.is_empty() => result
+                    // The typed letters, wherever the row shows them: inside
+                    // the quotes of "Search X for “q”", or within a
+                    // remembered search ("rust book" for "rus"). The row's
+                    // own query is the whole remembered search, so matching
+                    // that highlighted the entire name. ASCII lowercasing
+                    // keeps byte offsets.
+                    ResultAction::WebSearch { .. } if !query.is_empty() => result
                         .entry
                         .name
-                        .rfind(query.as_str())
+                        .to_ascii_lowercase()
+                        .rfind(&query.to_ascii_lowercase())
                         .map(|at| std::iter::once(at..at + query.len()).collect())
                         .unwrap_or_default(),
                     _ => Vec::new(),
@@ -765,7 +818,8 @@ impl RissApp {
                     entry,
                 })
                 .collect();
-            self.results.sort_by_key(|r| r.entry.name.to_lowercase());
+            self.results
+                .sort_by_cached_key(|r| r.entry.name.to_lowercase());
         } else if self.show_all_apps {
             self.results = self
                 .apps
@@ -781,7 +835,8 @@ impl RissApp {
             // The list is painted bottom-up, so A-first here puts A at the
             // bottom, next to the search bar -- KISS's default
             // (`ReversedNameComparator`, "listview starts at the bottom").
-            self.results.sort_by_key(|r| r.entry.name.to_lowercase());
+            self.results
+                .sort_by_cached_key(|r| r.entry.name.to_lowercase());
             if self.settings.enabled("apps-a-on-top") {
                 self.results.reverse();
             }
@@ -872,7 +927,13 @@ impl RissApp {
         // Previously run web searches and shell commands resurface as the
         // query narrows.
         if self.settings.enabled("search-through-history") {
+            let web_row = self.settings.enabled("enable-search");
             for previous in self.history.recent_searches(20) {
+                // Typing a past search exactly already gets the web search
+                // row for it; a second row saying the same was a duplicate.
+                if web_row && previous.trim().eq_ignore_ascii_case(query.trim()) {
+                    continue;
+                }
                 if previous.to_lowercase().contains(&query_lower) {
                     let mut result = self.web_search_result(&previous);
                     result.entry.name = previous.clone();
@@ -980,7 +1041,7 @@ impl RissApp {
             HistoryMode::from_key(settings.value("history-mode")),
             now,
             settings.enabled("exclude-favorites-history"),
-            &Self::history_excluded_set(settings),
+            &ExclusionList::from_setting(settings, "edit-excluded-from-history-apps"),
         );
         let limit = settings.number("number-of-display-elements", 20);
         results.truncate(if limit == 0 { usize::MAX } else { limit });
@@ -999,59 +1060,37 @@ impl RissApp {
         mode: HistoryMode,
         now: u64,
         hide_favorites: bool,
-        excluded: &HashSet<String>,
+        excluded: &ExclusionList,
     ) {
         if hide_favorites {
             results.retain(|r| !r.entry.is_favorite);
         }
         if !excluded.is_empty() {
-            results.retain(|r| !excluded.contains(&r.entry.exec));
+            results.retain(|r| !excluded.contains(&r.entry));
         }
+        // Keys are computed once per row, not twice per comparison: the
+        // comparator used to lowercase both names (two allocations) and look
+        // both apps up in the history maps on every one of n·log n calls.
         if mode == HistoryMode::Alphabetical {
-            results.sort_by_key(|r| r.entry.name.to_lowercase());
+            results.sort_by_cached_key(|r| r.entry.name.to_lowercase());
             return;
         }
-        results.sort_by(|a, b| {
-            let score_a = history.rank_score(mode, &a.entry.exec, now);
-            let score_b = history.rank_score(mode, &b.entry.exec, now);
-            score_b
-                .partial_cmp(&score_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    a.entry
-                        .name
-                        .to_lowercase()
-                        .cmp(&b.entry.name.to_lowercase())
-                })
+        results.sort_by_cached_key(|r| {
+            (
+                std::cmp::Reverse(OrdF64(history.rank_score(mode, &r.entry.exec, now))),
+                r.entry.name.to_lowercase(),
+            )
         });
     }
 
-    /// Exec commands the user excluded from history recording/display.
-    fn history_excluded_set(settings: &SettingsData) -> HashSet<String> {
-        settings
-            .value("edit-excluded-from-history-apps")
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect()
-    }
-
     fn is_excluded_from_history(&self, entry: &AppEntry) -> bool {
-        let excluded = self.settings.value("edit-excluded-from-history-apps");
-        excluded
-            .split(',')
-            .map(str::trim)
-            .any(|x| !x.is_empty() && (entry.exec == x || entry.name.eq_ignore_ascii_case(x)))
+        ExclusionList::from_setting(&self.settings, "edit-excluded-from-history-apps")
+            .contains(entry)
     }
 
     /// Is the app on the `edit-excluded-apps` list (hidden from the lists)?
     fn is_excluded_from_search(&self, entry: &AppEntry) -> bool {
-        let excluded = self.settings.value("edit-excluded-apps");
-        excluded
-            .split(',')
-            .map(str::trim)
-            .any(|x| !x.is_empty() && (entry.exec == x || entry.name.eq_ignore_ascii_case(x)))
+        ExclusionList::from_setting(&self.settings, "edit-excluded-apps").contains(entry)
     }
 
     /// Add or remove an app from the `edit-excluded-apps` list.
@@ -1152,7 +1191,7 @@ impl RissApp {
                 self.query.clear();
                 self.show_all_apps = false;
                 self.show_hidden = false;
-                self.rederive_apps();
+                self.note_launch(exec);
                 self.set_status(format!("Opened {}", name));
                 if self.settings.enabled("hide-keyboard") {
                     self.surrender_search_focus = true;
@@ -1160,6 +1199,27 @@ impl RissApp {
             }
             Err(error) => self.set_status(error),
         }
+    }
+
+    /// A launch changes two numbers on one app. The history view reads them
+    /// from `apps` (`get_default_apps` keeps launched apps), so they are
+    /// patched there and in `all_apps` -- not re-derived with a full index
+    /// rebuild that normalizes every name again on the way out. The index
+    /// does not need them: search ranking takes history from
+    /// `SearchParams::known_ids`, resolved per query.
+    fn note_launch(&mut self, exec: &str) {
+        let count = self.history.get_launch_count(exec);
+        let last = self.history.get_last_launched(exec);
+        for app in self
+            .all_apps
+            .iter_mut()
+            .chain(self.apps.iter_mut())
+            .filter(|app| app.exec == exec)
+        {
+            app.launch_count = count;
+            app.last_launched = last;
+        }
+        self.update_results();
     }
 
     fn launch_result(&mut self, index: usize) {
@@ -1320,9 +1380,41 @@ impl RissApp {
 
     /// Persist settings, surfacing write failures instead of discarding them.
     fn save_settings(&mut self) {
+        // Whatever edits were waiting go out with this write.
+        self.settings_dirty_at = None;
         if let Err(err) = self.settings.save() {
             log::error!("Failed to save settings: {err}");
             self.set_status(format!("Could not save settings: {err}"));
+        }
+    }
+
+    /// A settings-screen edit: in effect at once, written once the user
+    /// pauses. Every keystroke in a text setting and every frame of a number
+    /// drag used to serialize and rewrite `settings.json` on the UI thread
+    /// -- some 60 writes a second while dragging.
+    fn mark_settings_dirty(&mut self) {
+        self.settings_dirty_at = Some(Instant::now());
+    }
+
+    /// Write pending settings edits now (leaving the settings screen, or
+    /// shutting down).
+    fn flush_settings(&mut self) {
+        if self.settings_dirty_at.is_some() {
+            self.save_settings();
+        }
+    }
+
+    /// Write pending settings edits once they have been quiet for
+    /// [`SETTINGS_SAVE_DELAY`], and make sure a frame comes to do it.
+    fn flush_settings_when_quiet(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.settings_dirty_at else {
+            return;
+        };
+        let quiet = at.elapsed();
+        if quiet >= SETTINGS_SAVE_DELAY {
+            self.save_settings();
+        } else {
+            ctx.request_repaint_after(SETTINGS_SAVE_DELAY - quiet);
         }
     }
 
@@ -1417,6 +1509,16 @@ impl RissApp {
     }
 }
 
+/// How long settings edits must be quiet before they are written.
+const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+impl Drop for RissApp {
+    /// The last edits of a session are not lost to the save delay.
+    fn drop(&mut self) {
+        self.flush_settings();
+    }
+}
+
 impl eframe::App for RissApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Worker answers first, before anything is laid out: the frame paints
@@ -1457,6 +1559,7 @@ impl eframe::App for RissApp {
             self.pending_uninstall = None;
         }
         self.timer_tick();
+        self.flush_settings_when_quiet(ctx);
         if !self.startup_notes.is_empty() {
             let notes = std::mem::take(&mut self.startup_notes);
             self.set_status(notes.join(" • "));
@@ -1672,7 +1775,17 @@ impl RissApp {
     /// What a successful launch does, minus spawning the process.
     pub(crate) fn record_launch_for_test(&mut self, exec: &str) {
         self.history.record_launch(exec);
-        self.rederive_apps();
+        self.note_launch(exec);
+    }
+
+    /// What activating a web search row remembers.
+    pub(crate) fn record_search_for_test(&mut self, query: &str) {
+        self.history.record_search(query);
+    }
+
+    /// Every row's text, provider rows included.
+    pub(crate) fn row_names_for_test(&self) -> Vec<String> {
+        self.results.iter().map(|r| r.entry.name.clone()).collect()
     }
 
     /// The usage stamped on the app the lists are built from.
@@ -1784,7 +1897,7 @@ mod tests {
             HistoryMode::Recency,
             6000,
             false,
-            &HashSet::new(),
+            &ExclusionList::default(),
         );
         assert_eq!(results[0].entry.exec, "recent-light");
         assert_eq!(results[1].entry.exec, "heavy-old");
@@ -1805,7 +1918,7 @@ mod tests {
             HistoryMode::Recency,
             6000,
             true,
-            &HashSet::new(),
+            &ExclusionList::default(),
         );
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].entry.exec, "plain");

@@ -571,14 +571,13 @@ fn spawn_detached(argv: &[String]) -> Result<(), String> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| "Empty command".to_string())?;
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Failed to run {}: {error}", argv.join(" ")))
+    providers::spawn_reaped(
+        Command::new(program)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|error| format!("Failed to run {}: {error}", argv.join(" ")))
 }
 
 #[cfg(test)]

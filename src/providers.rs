@@ -126,6 +126,32 @@ fn is_executable_file(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Start `command` and let it go.
+///
+/// The launcher outlives what it starts, and `Child` does not wait on drop,
+/// so every launched app that later quit used to linger as a zombie for as
+/// long as RISS ran. A small thread now waits for each child (reaping it the
+/// moment it exits). stdin is closed, and the child gets its own process
+/// group, so Ctrl+C in the terminal RISS was started from does not take
+/// every launched app down with it.
+#[cfg(not(target_os = "android"))]
+pub fn spawn_reaped(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    // Waiting needs next to no stack. If the thread cannot be created the
+    // child is still running; it is only left unreaped.
+    let _ = std::thread::Builder::new()
+        .name("riss-reaper".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 /// Is `program` available on `PATH`?
 #[cfg(not(target_os = "android"))]
 pub fn command_exists(program: &str) -> bool {
@@ -162,13 +188,13 @@ pub fn run_in_terminal(argv: &[String]) -> Result<(), String> {
         let Some((program, args)) = full.split_first() else {
             continue;
         };
-        if std::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
+        if spawn_reaped(
+            std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .is_ok()
         {
             return Ok(());
         }
@@ -189,11 +215,7 @@ pub fn run_command(command: &str) -> Result<(), String> {
 
     #[cfg(not(target_os = "android"))]
     {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .spawn()
-            .map(|_| ())
+        spawn_reaped(std::process::Command::new("sh").arg("-c").arg(command))
             .map_err(|e| format!("Could not run {}: {}", command, e))
     }
 }

@@ -25,10 +25,7 @@ impl RissApp {
                         )
                         .clicked()
                     {
-                        self.screen = Screen::Launcher;
-                        // No setting changes the discovered package set, so
-                        // leaving Settings re-derives instead of rescanning.
-                        self.rederive_apps();
+                        self.leave_settings();
                     }
                     ui.heading("Settings");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -271,7 +268,7 @@ impl RissApp {
                                     }
                                 });
                             if changed {
-                                self.save_settings();
+                                self.mark_settings_dirty();
                                 self.invalidate_search_cache();
                             }
                             ui.add_space(3.0);
@@ -279,6 +276,17 @@ impl RissApp {
                         ui.add_space(30.0);
                     });
             });
+    }
+
+    /// Back to the launcher, from the ‹ button or the Back / Escape key
+    /// alike. The key used to skip the re-derive, so an exclusion or tag
+    /// edited in Settings did not apply after Android's Back.
+    pub(super) fn leave_settings(&mut self) {
+        self.screen = Screen::Launcher;
+        self.flush_settings();
+        // No setting changes the discovered package set, so leaving Settings
+        // re-derives instead of rescanning.
+        self.rederive_apps();
     }
 
     fn run_setting_action(&mut self, key: &str) {

@@ -486,3 +486,44 @@ fn a_started_uninstall_is_watched_until_the_app_is_gone() {
     app.install_apps_for_test(remaining);
     assert!(!app.watching_removal_for_test());
 }
+
+/// Excluding an app from history by its name (the setting is free text)
+/// must take it off the history view, not only stop recording it.
+#[test]
+fn an_app_excluded_from_history_by_name_leaves_the_history_view() {
+    let mut app = launcher(sample_for("history-name"));
+    app.record_launch_for_test("files-history-name");
+    assert_eq!(type_query(&mut app, ""), ["Files"]);
+    app.set_setting_for_test("edit-excluded-from-history-apps", "files");
+    assert!(
+        type_query(&mut app, "").is_empty(),
+        "excluded by name, still shown in history"
+    );
+}
+
+/// A remembered web search is offered once, and highlights what was typed.
+#[test]
+fn a_past_web_search_is_offered_once_with_the_typed_letters_highlighted() {
+    let mut app = launcher(sample());
+    app.record_search_for_test("rust book");
+
+    type_query(&mut app, "rust book");
+    let rows = app.row_names_for_test();
+    assert!(
+        rows.contains(&"Search DuckDuckGo for “rust book”".to_string()),
+        "{rows:?}"
+    );
+    assert!(
+        !rows.contains(&"rust book".to_string()),
+        "the remembered search duplicated the web search row: {rows:?}"
+    );
+
+    type_query(&mut app, "rus");
+    let rows = app.row_names_for_test();
+    assert!(rows.contains(&"rust book".to_string()), "{rows:?}");
+    assert_eq!(app.highlights_for_test("rust book"), ["rus"]);
+    assert_eq!(
+        app.highlights_for_test("Search DuckDuckGo for “rus”"),
+        ["rus"]
+    );
+}

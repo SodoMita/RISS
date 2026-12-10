@@ -10,7 +10,7 @@ impl RissApp {
             .input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::BrowserBack));
         if self.screen == Screen::Settings {
             if back_pressed {
-                self.screen = Screen::Launcher;
+                self.leave_settings();
             }
             return;
         }
